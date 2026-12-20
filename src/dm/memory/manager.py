@@ -617,7 +617,17 @@ class MemoryManager:
         """Return all stored Entity nodes for the ``/journal`` command."""
         assert self._graph is not None, "Call load() before get_entities()"
         await self.flush_pending()
-        return await self._graph.get_entities()
+        try:
+            entities = await self._graph.get_entities()
+            self._clear_health_issue("graph_search")
+            return entities
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Graph entity listing failed (%s); returning empty list.", exc)
+            self._record_health_issue(
+                "graph_search",
+                f"Graph memory search failed ({self._short_error(exc)}); using recent session only.",
+            )
+            return []
 
     async def search_entity(self, name: str) -> list[dict]:
         """Return edges related to *name* for the ``/graph`` command."""

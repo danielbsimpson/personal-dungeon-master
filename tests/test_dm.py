@@ -896,6 +896,13 @@ class TestStickyCombat:
             )
             == NarrativeState.COMBAT
         )
+        assert (
+            detect_narrative_state(
+                "I cast sleep on the goblins.",
+                current_state=NarrativeState.COMBAT,
+            )
+            == NarrativeState.COMBAT
+        )
 
     def test_combat_exits_on_end_phrase_or_rest(self):
         from src.dm.context_builder import detect_narrative_state

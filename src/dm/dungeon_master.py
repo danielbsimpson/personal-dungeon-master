@@ -1031,6 +1031,7 @@ class DungeonMaster:
         response_parts: list[str] = []
         pending = ""
         interrupted = False
+        completed_loop = False
 
         try:
             for chunk in self._llm.stream(
@@ -1047,7 +1048,9 @@ class DungeonMaster:
                 if safe:
                     response_parts.append(safe)
                     yield safe
-        finally:
+
+            completed_loop = True
+
             # Flush remaining buffered text only when not interrupted so
             # memory strictly matches what was emitted to the player.
             if pending and not interrupted:
@@ -1064,7 +1067,9 @@ class DungeonMaster:
 
             if interrupted:
                 yield "\n\n*[interrupted]*"
-
+        finally:
+            if not completed_loop:
+                interrupted = True
             full_response = "".join(response_parts)
             self._last_stream_interrupted = interrupted
             self._last_roll_results = roll_results

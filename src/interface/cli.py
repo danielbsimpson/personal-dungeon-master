@@ -179,13 +179,6 @@ class _InterruptWatcher:
             self._thread.join(timeout=0.2)
 
 
-def _create_interrupt_watcher(
-    cancel_event: threading.Event | None = None,
-) -> _InterruptWatcher:
-    """Create a keypress interrupt watcher bound to *cancel_event* (if given)."""
-    return _InterruptWatcher(cancel_event)
-
-
 async def _stream_live_panel(
     stream_factory,
     dm: DungeonMaster,
@@ -200,14 +193,9 @@ async def _stream_live_panel(
 
     accumulated = ""
 
-    with _create_interrupt_watcher(cancel_event) as ev:
+    with _InterruptWatcher(cancel_event) as ev:
         with Live(
-            Panel(
-                Markdown(""),
-                title="[bold green]Dungeon Master[/bold green]",
-                border_style="green",
-                padding=(1, 2),
-            ),
+            Text(""),
             console=console,
             refresh_per_second=12,
             vertical_overflow="visible",

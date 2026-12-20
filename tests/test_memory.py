@@ -376,6 +376,17 @@ class TestMemoryBackgroundAndHealth:
         assert manager.health_issues == {}
         assert manager.health_summary() is None
 
+    async def test_get_entities_degrades_gracefully_on_graph_error(
+        self, tmp_path: Path
+    ) -> None:
+        manager, mock_graph = _make_manager(tmp_path)
+        mock_graph.get_entities = AsyncMock(side_effect=RuntimeError("kuzu locked"))
+
+        assert await manager.get_entities() == []
+        assert manager.is_degraded is True
+        assert "graph_search" in manager.health_issues
+        assert manager.consume_health_warnings()
+
 
 class TestEmbeddingAndCompressionSettings:
     def test_compression_disabled_by_default_and_opt_in_via_env(

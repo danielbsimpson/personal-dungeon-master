@@ -57,8 +57,14 @@ def build_graphiti_clients(
         ``(llm_client, embedder)`` ready to pass into ``GraphitiStore``.
     """
     llm_base_url = _normalize_openai_base_url(settings.llamacpp_base_url)
-    raw_embed_url = (getattr(settings, "embedding_base_url", "") or "").strip()
-    embed_base_url = _normalize_openai_base_url(raw_embed_url or settings.llamacpp_base_url)
+    effective_embed = getattr(settings, "effective_embedding_base_url", None)
+    if isinstance(effective_embed, str) and effective_embed.strip():
+        embed_base_url = _normalize_openai_base_url(effective_embed)
+    else:
+        raw_embed_url = (getattr(settings, "embedding_base_url", "") or "").strip()
+        embed_base_url = _normalize_openai_base_url(
+            raw_embed_url or settings.llamacpp_base_url
+        )
 
     llm_config = LLMConfig(
         api_key="no-key-required",

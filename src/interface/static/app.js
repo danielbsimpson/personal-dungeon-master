@@ -133,7 +133,7 @@ startBtn.addEventListener('click', async () => {
     gameScreen.classList.remove('hidden');
     if (chatHeader) chatHeader.classList.remove('hidden');
     updateSessionHeader(data);
-    updateMemoryHealth(data.memory_health);
+    updateMemoryHealth(data.memory_health, false);
 
     // Boot avatar with selected personality
     const pData = state.personalities.find(p => p.name === data.personality);
@@ -222,7 +222,7 @@ function handleServerMsg(msg) {
       break;
 
     case 'memory_status':
-      updateMemoryHealth(msg);
+      updateMemoryHealth(msg, true);
       break;
 
     case 'state':
@@ -244,7 +244,7 @@ function updateSessionHeader(info) {
   }
 }
 
-function updateMemoryHealth(health) {
+function updateMemoryHealth(health, showMessages = true) {
   if (!health) return;
   if (memoryHealthBadge) {
     memoryHealthBadge.classList.toggle('hidden', !health.degraded);
@@ -252,7 +252,7 @@ function updateMemoryHealth(health) {
       memoryHealthBadge.title = health.warnings.join(' | ');
     }
   }
-  if (Array.isArray(health.warnings)) {
+  if (showMessages && Array.isArray(health.warnings)) {
     health.warnings.forEach(w => addSystemMsg(`⚠ ${w}`));
   }
 }

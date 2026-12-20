@@ -81,10 +81,49 @@ _REST_KEYWORDS: frozenset[str] = frozenset({
     "sleep", "we rest", "i rest",
 })
 
+# Only unambiguous rest phrases should pull the party out of active COMBAT
+# (so e.g. "I cast sleep on the goblins" keeps combat rules loaded).
+_COMBAT_EXIT_REST_KEYWORDS: frozenset[str] = frozenset({
+    "long rest", "short rest", "take a rest", "make camp", "set up camp",
+    "we rest", "i rest", "go to sleep", "get some sleep",
+})
+
 _SOCIAL_KEYWORDS: frozenset[str] = frozenset({
     "persuade", "deceive", "intimidate", "negotiate", "i talk", "i speak",
     "convince", "tavern", "inn", "merchant",
 })
+
+
+def _transition_narrative_state(
+    text: str,
+    current_state: NarrativeState | None,
+    *,
+    preserve_on_neutral: bool,
+) -> NarrativeState:
+    """Classify *text* and compute the next narrative state with sticky combat."""
+    lower = text.lower()
+    ends_combat = any(kw in lower for kw in _COMBAT_END_KEYWORDS)
+    is_rest = any(kw in lower for kw in _REST_KEYWORDS)
+    exits_combat_to_rest = any(kw in lower for kw in _COMBAT_EXIT_REST_KEYWORDS)
+    is_social = any(kw in lower for kw in _SOCIAL_KEYWORDS)
+    is_combat = (not ends_combat) and any(kw in lower for kw in _COMBAT_KEYWORDS)
+
+    if current_state == NarrativeState.COMBAT:
+        if exits_combat_to_rest:
+            return NarrativeState.REST
+        if ends_combat:
+            return NarrativeState.SOCIAL if is_social else NarrativeState.EXPLORATION
+        return NarrativeState.COMBAT
+
+    if is_combat:
+        return NarrativeState.COMBAT
+    if is_rest:
+        return NarrativeState.REST
+    if is_social:
+        return NarrativeState.SOCIAL
+    if preserve_on_neutral and current_state is not None:
+        return current_state
+    return NarrativeState.EXPLORATION
 
 
 def detect_narrative_state(
@@ -97,30 +136,13 @@ def detect_narrative_state(
 
     When *current_state* is :attr:`NarrativeState.COMBAT`, combat remains
     sticky across turns whose text contains no combat keywords until combat
-    explicitly ends (via a combat-end phrase or rest keywords).
+    explicitly ends (via a combat-end phrase or unambiguous rest phrase).
 
     Priority: COMBAT > REST > SOCIAL > EXPLORATION.
     """
-    lower = text.lower()
-    ends_combat = any(kw in lower for kw in _COMBAT_END_KEYWORDS)
-    is_rest = any(kw in lower for kw in _REST_KEYWORDS)
-    is_social = any(kw in lower for kw in _SOCIAL_KEYWORDS)
-    is_combat = (not ends_combat) and any(kw in lower for kw in _COMBAT_KEYWORDS)
-
-    if current_state == NarrativeState.COMBAT:
-        if is_rest:
-            return NarrativeState.REST
-        if ends_combat:
-            return NarrativeState.SOCIAL if is_social else NarrativeState.EXPLORATION
-        return NarrativeState.COMBAT
-
-    if is_combat:
-        return NarrativeState.COMBAT
-    if is_rest:
-        return NarrativeState.REST
-    if is_social:
-        return NarrativeState.SOCIAL
-    return NarrativeState.EXPLORATION
+    return _transition_narrative_state(
+        text, current_state, preserve_on_neutral=False
+    )
 
 
 def detect_dm_state_transition(
@@ -135,27 +157,9 @@ def detect_dm_state_transition(
     """
     if not dm_text.strip():
         return current_state
-
-    lower = dm_text.lower()
-    ends_combat = any(kw in lower for kw in _COMBAT_END_KEYWORDS)
-    is_rest = any(kw in lower for kw in _REST_KEYWORDS)
-    is_social = any(kw in lower for kw in _SOCIAL_KEYWORDS)
-    is_combat = (not ends_combat) and any(kw in lower for kw in _COMBAT_KEYWORDS)
-
-    if current_state == NarrativeState.COMBAT:
-        if is_rest:
-            return NarrativeState.REST
-        if ends_combat:
-            return NarrativeState.SOCIAL if is_social else NarrativeState.EXPLORATION
-        return NarrativeState.COMBAT
-
-    if is_combat:
-        return NarrativeState.COMBAT
-    if is_rest:
-        return NarrativeState.REST
-    if is_social:
-        return NarrativeState.SOCIAL
-    return current_state
+    return _transition_narrative_state(
+        dm_text, current_state, preserve_on_neutral=True
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
