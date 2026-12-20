@@ -399,9 +399,13 @@ async def build_system_prompt(
                     max_window=retrieval_cfg.adjacency_window,
                     progress_index=memory.campaign_progress,
                 )
-                # Phase F + G: compress when enabled for this state.
+                # Phase F + G: compress when enabled both for this state and in settings.
                 if segments and retrieval_cfg.compress and llm_fn is not None:
-                    from src.config import settings as _cfg
+                    from src.config import Settings
+                    from src.config import settings as _default_cfg
+
+                    _mem_cfg = getattr(memory, "_settings", None)
+                    _cfg = _mem_cfg if isinstance(_mem_cfg, Settings) else _default_cfg
                     if _cfg.compression_enabled:
                         compressed: list[str] = []
                         for seg in segments:

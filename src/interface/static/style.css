@@ -237,6 +237,39 @@ select:focus { border-color: var(--border-glow); }
   background: var(--bg);
 }
 
+#chat-header {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+  padding: .45rem 1rem;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .15rem .55rem;
+  border-radius: 4px;
+  font-family: var(--font-heading);
+  font-size: .72rem;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-dim);
+}
+
+.status-badge--warn {
+  border-color: var(--gold-dim);
+  color: var(--gold);
+  background: #251e12;
+  margin-left: auto;
+}
+
 #chat-log {
   flex: 1;
   overflow-y: auto;

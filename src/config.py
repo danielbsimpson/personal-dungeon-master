@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     session_window: int = 20
     """Number of most-recent messages kept in the short-term session window."""
 
+    embedding_base_url: str = ""
+    """Optional base URL for a dedicated llama.cpp embedding server
+    (e.g. ``http://localhost:8081``).  Defaults to ``llamacpp_base_url`` when blank."""
+
     embedding_model: str = "nomic-embed-text"
     """Embedding model name to use for Graphiti entity embeddings."""
 
@@ -82,11 +86,11 @@ class Settings(BaseSettings):
     """Whether to send anonymous telemetry to Graphiti/Zep."""
 
     # ── Contextual compression (Phase F) ─────────────────────────────────────
-    compression_enabled: bool = True
+    compression_enabled: bool = False
     """
     Master switch for Phase F contextual compression.
-    Set to False to disable LLM compression of retrieved segments (useful when
-    debugging retrieval quality or running on slow hardware).
+    Defaults to False so local servers avoid extra per-segment LLM calls.
+    Set ``COMPRESSION_ENABLED=true`` to opt in.
     """
 
     compression_max_passage_tokens: int = 800
@@ -180,6 +184,11 @@ class Settings(BaseSettings):
         if not p.is_absolute():
             p = _PROJECT_ROOT / p
         return p.resolve()
+
+    @property
+    def effective_embedding_base_url(self) -> str:
+        """Return the embedding server base URL, falling back to ``llamacpp_base_url``."""
+        return (self.embedding_base_url.strip() or self.llamacpp_base_url).rstrip("/")
 
     @model_validator(mode="after")
     def _validate_provider_fields(self) -> "Settings":

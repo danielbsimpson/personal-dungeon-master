@@ -8,8 +8,9 @@ directly relevant to the current player action.  The compressed output is
 injected into the system prompt instead of the full segment, saving tokens
 on models with limited context windows.
 
-Compression is optional: set ``COMPRESSION_ENABLED=false`` in ``.env`` or
-pass ``llm_fn=None`` to ``build_system_prompt`` to skip it entirely.
+Compression is opt-in (disabled by default): set ``COMPRESSION_ENABLED=true``
+in ``.env`` to enable it, or pass ``llm_fn=None`` to ``build_system_prompt``
+to skip it entirely.
 """
 
 from __future__ import annotations

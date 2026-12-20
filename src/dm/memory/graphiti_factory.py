@@ -32,6 +32,14 @@ if TYPE_CHECKING:
     from src.config import Settings
 
 
+def _normalize_openai_base_url(url: str) -> str:
+    """Normalise *url* so it ends with a single ``/v1`` segment."""
+    cleaned = url.strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        return cleaned
+    return f"{cleaned}/v1"
+
+
 def build_graphiti_clients(
     settings: "Settings",
 ) -> tuple[OpenAIGenericClient, OpenAIEmbedder]:
@@ -48,19 +56,21 @@ def build_graphiti_clients(
     tuple[OpenAIGenericClient, OpenAIEmbedder]
         ``(llm_client, embedder)`` ready to pass into ``GraphitiStore``.
     """
-    base_url = f"{settings.llamacpp_base_url}/v1"
+    llm_base_url = _normalize_openai_base_url(settings.llamacpp_base_url)
+    raw_embed_url = (getattr(settings, "embedding_base_url", "") or "").strip()
+    embed_base_url = _normalize_openai_base_url(raw_embed_url or settings.llamacpp_base_url)
 
     llm_config = LLMConfig(
         api_key="no-key-required",
         model=settings.dm_model or "llama3.1:8b",
-        base_url=base_url,
+        base_url=llm_base_url,
         temperature=settings.dm_temperature,
     )
     llm_client = OpenAIGenericClient(config=llm_config)
 
     embedder_config = OpenAIEmbedderConfig(
         api_key="no-key-required",
-        base_url=base_url,
+        base_url=embed_base_url,
         embedding_model=settings.embedding_model,
         embedding_dim=settings.embedding_dim,
     )

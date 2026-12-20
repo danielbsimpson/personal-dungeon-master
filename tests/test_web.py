@@ -395,3 +395,65 @@ def test_websocket_unknown_session_sends_error():
         with client.websocket_connect("/session/no-such-id/chat") as ws:
             data = ws.receive_json()
             assert data["type"] == "error"
+
+
+def test_start_session_includes_memory_health(client):
+    from pathlib import Path
+
+    from src.campaign.loader import Campaign
+
+    mock_campaign_meta = Campaign(
+        name="example-campaign",
+        path=Path("/fake"),
+        readme_path=Path("/fake/README.md"),
+        character_path=Path("/fake/character.md"),
+        creature_path=Path("/fake/creature.md"),
+        book_path=Path("/fake/example-campaign.txt"),
+    )
+    mock_memory = MagicMock()
+    mock_memory.load = AsyncMock()
+    mock_memory.embed = AsyncMock(return_value=[[0.1] * 768])
+    mock_memory.is_degraded = True
+    mock_memory.health_issues = {"embeddings": "Embedding server unavailable"}
+    mock_memory.consume_health_warnings = MagicMock(return_value=["Embedding server unavailable"])
+
+    with (
+        patch("src.interface.web.load_campaigns", return_value=[mock_campaign_meta]),
+        patch("src.interface.web.parse_campaign", return_value=MagicMock()),
+        patch("src.interface.web.load_rules", return_value=MagicMock()),
+        patch("src.interface.web.create_provider", return_value=MagicMock()),
+        patch("src.interface.web.MemoryManager", return_value=mock_memory),
+        patch("src.interface.web.enrich_campaign", new_callable=AsyncMock),
+    ):
+        resp = client.post(
+            "/session/start",
+            json={"campaign": "example-campaign", "personality": "The Sage"},
+        )
+
+    assert resp.status_code == 200
+    health = resp.json()["memory_health"]
+    assert health["degraded"] is True
+    assert "Embedding server unavailable" in health["warnings"]
+
+
+def test_websocket_emits_memory_status_when_degraded():
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_mock_session()
+    session.memory.is_degraded = True
+    session.memory.consume_health_warnings = MagicMock(
+        return_value=["Graph memory ingestion failed (RuntimeError: boom)."]
+    )
+    _sessions[sid] = session
+
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                opening = ws.receive_json()
+                assert opening["type"] == "opening"
+                status = ws.receive_json()
+                assert status["type"] == "memory_status"
+                assert status["degraded"] is True
+                assert "Graph memory ingestion failed" in status["warnings"][0]
+    finally:
+        _sessions.pop(sid, None)

@@ -23,6 +23,7 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
 import logging
@@ -67,6 +68,91 @@ class MemoryManager:
         # Accumulated episode texts for RAPTOR / MemoRAG (current session)
         self._episode_texts: list[str] = []
         self._session_number: int = 0
+        # Background ingestion / RAPTOR task chain (FIFO)
+        self._bg_task: Optional[asyncio.Task[None]] = None
+        # Degraded-memory health tracking
+        self._health_issues: dict[str, str] = {}
+        self._unseen_warnings: list[str] = []
+
+    # ------------------------------------------------------------------
+    # Health & background task helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _short_error(exc: Exception) -> str:
+        """Format *exc* concisely for player-facing degraded-memory notices."""
+        msg = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+        if len(msg) > 120:
+            msg = msg[:117] + "..."
+        return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+    def _record_health_issue(self, component: str, message: str) -> None:
+        """Record a degraded-memory issue, queueing a warning only when new/changed."""
+        prev = self._health_issues.get(component)
+        self._health_issues[component] = message
+        if prev != message:
+            self._unseen_warnings.append(message)
+
+    def _clear_health_issue(self, component: str) -> None:
+        """Clear a degraded-memory issue after *component* recovers."""
+        self._health_issues.pop(component, None)
+
+    @property
+    def is_degraded(self) -> bool:
+        """True if any memory or embedding component currently has an active failure."""
+        return bool(self._health_issues)
+
+    @property
+    def health_issues(self) -> dict[str, str]:
+        """Snapshot of active degraded-memory issues keyed by component name."""
+        return dict(self._health_issues)
+
+    def consume_health_warnings(self) -> list[str]:
+        """Return and clear newly recorded degraded-memory warning messages."""
+        warnings = list(self._unseen_warnings)
+        self._unseen_warnings.clear()
+        return warnings
+
+    def health_summary(self) -> str | None:
+        """Return a concise one-line summary of active memory issues, or ``None``."""
+        if not self._health_issues:
+            return None
+        return " | ".join(self._health_issues.values())
+
+    @property
+    def has_pending_ingestion(self) -> bool:
+        """True while a background ingestion or RAPTOR rebuild task is still running."""
+        return self._bg_task is not None and not self._bg_task.done()
+
+    def _enqueue_background(
+        self, coro_factory: Callable[[], Awaitable[None]]
+    ) -> asyncio.Task[None]:
+        """Schedule *coro_factory* behind any previous background memory task (FIFO)."""
+        prev = self._bg_task
+
+        async def _runner() -> None:
+            if prev is not None:
+                try:
+                    await prev
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+            await coro_factory()
+
+        task = asyncio.create_task(_runner())
+        self._bg_task = task
+        return task
+
+    async def flush_pending(self) -> None:
+        """Await any in-flight background ingestion or RAPTOR rebuild tasks."""
+        while self._bg_task is not None:
+            task = self._bg_task
+            try:
+                await task
+            finally:
+                if self._bg_task is task:
+                    self._bg_task = None
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -171,16 +257,46 @@ class MemoryManager:
         self._session.append("assistant", dm_response)
         self._episode_texts.append(dm_response)  # Phase H/I accumulation
 
+        graph = self._graph
+        campaign_name = self._campaign_name
+        self._enqueue_background(
+            lambda: self._ingest_episode(
+                graph=graph,
+                turn=turn,
+                dm_response=dm_response,
+                source_description=source_description,
+                campaign_name=campaign_name,
+            )
+        )
+        # Let fast/mocked coroutines start (and finish if non-blocking) on this tick
+        # while allowing slow Graphiti extraction to continue in the background.
+        await asyncio.sleep(0)
+
+    async def _ingest_episode(
+        self,
+        *,
+        graph: GraphitiStore,
+        turn: int,
+        dm_response: str,
+        source_description: str,
+        campaign_name: str,
+    ) -> None:
+        """Ingest one DM response into Graphiti and track health status."""
         try:
-            await self._graph.add_episode(
+            await graph.add_episode(
                 name=f"turn_{turn}",
                 content=dm_response,
                 source_description=source_description,
                 turn=turn,
-                group_id=self._campaign_name,
+                group_id=campaign_name,
             )
+            self._clear_health_issue("graph_ingest")
         except Exception as exc:  # noqa: BLE001
             log.warning("Graph memory add_episode failed (%s); skipping.", exc)
+            self._record_health_issue(
+                "graph_ingest",
+                f"Graph memory ingestion failed ({self._short_error(exc)}); long-term recall may be incomplete.",
+            )
 
     # ------------------------------------------------------------------
     # Context retrieval
@@ -213,6 +329,7 @@ class MemoryManager:
             ``""`` if the graph is empty or no relevant facts were found.
         """
         assert self._graph is not None, "Call load() before get_context()"
+        await self.flush_pending()
 
         query = current_text
         raptor_context = ""
@@ -248,8 +365,13 @@ class MemoryManager:
 
         try:
             graph_context = await self._graph.search(query, group_id, num_results=num_results)
+            self._clear_health_issue("graph_search")
         except Exception as exc:  # noqa: BLE001
             log.warning("Graph memory search failed (%s); skipping.", exc)
+            self._record_health_issue(
+                "graph_search",
+                f"Graph memory search failed ({self._short_error(exc)}); using recent session only.",
+            )
             graph_context = ""
 
         parts = [p for p in [raptor_context, graph_context] if p]
@@ -257,7 +379,7 @@ class MemoryManager:
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """
-        Embed *texts* using the configured Ollama embedder.
+        Embed *texts* using the configured embedding server.
 
         Used by context_builder to obtain query embeddings for hierarchical
         campaign index retrieval (Phase C).
@@ -273,7 +395,16 @@ class MemoryManager:
             One float vector per input string.
         """
         assert self._embedder is not None, "Call load() before embed()"
-        return await self._embedder.create(texts)
+        try:
+            vectors = await self._embedder.create(texts)
+            self._clear_health_issue("embeddings")
+            return vectors
+        except Exception as exc:
+            self._record_health_issue(
+                "embeddings",
+                f"Embedding server unavailable ({self._short_error(exc)}); semantic retrieval is degraded.",
+            )
+            raise
 
     def session_messages(self) -> list[dict]:
         """
@@ -352,6 +483,27 @@ class MemoryManager:
             self.raptor_tree.save(self._raptor_path)
         log.info("RAPTOR: rebuild complete (%d nodes).", len(self.raptor_tree.nodes))
 
+    def schedule_raptor_rebuild(
+        self,
+        llm_fn: Callable[[str], Awaitable[str]],
+    ) -> None:
+        """Schedule a RAPTOR tree rebuild on the background memory task queue."""
+        if not self._episode_texts or not self._settings.raptor_enabled:
+            return
+
+        async def _run() -> None:
+            try:
+                await self.rebuild_raptor(llm_fn)
+                self._clear_health_issue("raptor")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("RAPTOR background rebuild failed: %s", exc)
+                self._record_health_issue(
+                    "raptor",
+                    f"RAPTOR summary rebuild failed ({self._short_error(exc)}).",
+                )
+
+        self._enqueue_background(_run)
+
     # ------------------------------------------------------------------
     # Phase I — MemoRAG
     # ------------------------------------------------------------------
@@ -362,14 +514,11 @@ class MemoryManager:
     ) -> None:
         """Generate MemoRAG clues and rebuild the RAPTOR tree at session end.
 
-        Call this when the player quits or between sessions.  Clues are saved
-        to disk; the session episode list is cleared afterwards.
-
-        Parameters
-        ----------
-        llm_fn:
-            Async callable wrapping the LLM (prompt → response text).
+        Always awaits any in-flight background ingestion first so clean
+        shutdown never drops pending graph updates.
         """
+        await self.flush_pending()
+
         if not self._episode_texts:
             return
 
@@ -428,8 +577,11 @@ class MemoryManager:
             ``PermissionError``, retry after a short delay or restart the
             process.
         """
+        await self.flush_pending()
         self.reset_session()
         self._episode_texts = []
+        self._health_issues.clear()
+        self._unseen_warnings.clear()
 
         if self._graph is not None:
             await self._graph.close()
@@ -464,9 +616,21 @@ class MemoryManager:
     async def get_entities(self) -> list[dict]:
         """Return all stored Entity nodes for the ``/journal`` command."""
         assert self._graph is not None, "Call load() before get_entities()"
+        await self.flush_pending()
         return await self._graph.get_entities()
 
     async def search_entity(self, name: str) -> list[dict]:
         """Return edges related to *name* for the ``/graph`` command."""
         assert self._graph is not None, "Call load() before search_entity()"
-        return await self._graph.search_entity(name)
+        await self.flush_pending()
+        try:
+            results = await self._graph.search_entity(name)
+            self._clear_health_issue("graph_search")
+            return results
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Graph entity search failed (%s); returning empty list.", exc)
+            self._record_health_issue(
+                "graph_search",
+                f"Graph memory search failed ({self._short_error(exc)}); using recent session only.",
+            )
+            return []

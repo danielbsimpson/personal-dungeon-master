@@ -19,6 +19,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
 from typing import Optional
@@ -257,6 +258,7 @@ class DungeonMaster:
             of :class:`~src.dice.die.RollRequest` objects for any roll tags
             found in the response.
         """
+        await self._flush_memory()
         self._state = detect_narrative_state(player_input)
 
         system_prompt = await build_system_prompt(
@@ -319,16 +321,7 @@ class DungeonMaster:
         self._turn += 1
         await self._memory.record_turn(player_input, first_response, self._turn, speaker)
         self._maybe_advance_progress(first_response)
-
-        if (
-            self._settings.raptor_enabled
-            and self._turn > 0
-            and self._turn % self._settings.raptor_rebuild_every == 0
-        ):
-            try:
-                await self._memory.rebuild_raptor(self._make_llm_fn())
-            except Exception as exc:  # noqa: BLE001
-                log.warning("RAPTOR background rebuild failed: %s", exc)
+        self._maybe_schedule_raptor_rebuild()
 
     async def respond_with_rolls(
         self, player_input: str, roll_results: list, speaker: str | None = None
@@ -383,16 +376,7 @@ class DungeonMaster:
         self._turn += 1
         await self._memory.record_turn(player_input, recorded_response, self._turn, speaker)
         self._maybe_advance_progress(dm_response)
-
-        if (
-            self._settings.raptor_enabled
-            and self._turn > 0
-            and self._turn % self._settings.raptor_rebuild_every == 0
-        ):
-            try:
-                await self._memory.rebuild_raptor(self._make_llm_fn())
-            except Exception as exc:  # noqa: BLE001
-                log.warning("RAPTOR background rebuild failed: %s", exc)
+        self._maybe_schedule_raptor_rebuild()
 
         return dm_response
 
@@ -468,12 +452,13 @@ class DungeonMaster:
         )
 
     async def end_session(self) -> None:
-        """Generate session-end MemoRAG clues and rebuild the RAPTOR tree.
+        """Flush pending ingestion, generate MemoRAG clues, and rebuild RAPTOR.
 
         Call this when the player quits or between play sessions.  It is safe
         to skip — the game continues normally without it.
         """
         try:
+            await self._flush_memory()
             await self._memory.end_of_session(self._make_llm_fn())
         except Exception as exc:  # noqa: BLE001
             log.warning("Session-end memory update failed: %s", exc)
@@ -481,6 +466,26 @@ class DungeonMaster:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    async def _flush_memory(self) -> None:
+        """Await any pending background memory ingestion when supported."""
+        flush = getattr(self._memory, "flush_pending", None)
+        if callable(flush):
+            res = flush()
+            if inspect.isawaitable(res):
+                await res
+
+    def _maybe_schedule_raptor_rebuild(self) -> None:
+        """Queue a non-blocking periodic RAPTOR rebuild when due."""
+        if not (
+            self._settings.raptor_enabled
+            and self._turn > 0
+            and self._turn % self._settings.raptor_rebuild_every == 0
+        ):
+            return
+        scheduler = getattr(self._memory, "schedule_raptor_rebuild", None)
+        if callable(scheduler):
+            scheduler(self._make_llm_fn())
 
     def _make_llm_fn(self):
         """Return an async callable ``(prompt: str) -> str`` wrapping the
@@ -740,6 +745,7 @@ class DungeonMaster:
         str
             Incremental text chunks of the DM's narration.
         """
+        await self._flush_memory()
         self._state = detect_narrative_state(player_input)
 
         system_prompt = await build_system_prompt(

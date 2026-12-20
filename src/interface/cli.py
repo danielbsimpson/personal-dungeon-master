@@ -771,6 +771,18 @@ def _confirm(prompt: str) -> bool:
     return Confirm.ask(f"[bold yellow]{prompt}[/bold yellow]", default=False)
 
 
+def _print_memory_warnings(memory: MemoryManager) -> None:
+    """Display concise, non-intrusive degraded-memory warnings if any occurred."""
+    consume = getattr(memory, "consume_health_warnings", None)
+    if not callable(consume):
+        return
+    warnings = consume()
+    if not isinstance(warnings, list):
+        return
+    for warning in warnings:
+        console.print(f"[yellow]⚠ Memory degraded:[/yellow] [dim]{warning}[/dim]")
+
+
 # ---------------------------------------------------------------------------
 # Main session loop
 # ---------------------------------------------------------------------------
@@ -810,8 +822,10 @@ async def run_session(
         opening = await dm.start_campaign()
     print_roll_results(dm.last_roll_results)
     print_dm_response(opening)
+    _print_memory_warnings(memory)
     try:
         while True:
+            _print_memory_warnings(memory)
             console.print()
             raw = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
 
@@ -907,6 +921,7 @@ async def run_session(
             else:
                 action, speaker = raw, None
             await _stream_dm_response_two_phase(dm, action, speaker)
+            _print_memory_warnings(memory)
 
     except KeyboardInterrupt:
         console.print()

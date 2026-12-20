@@ -45,6 +45,8 @@ const switchBtn         = $('switch-personality-btn');
 const sceneImage        = $('scene-image');
 const imageCaption      = $('image-caption');
 const statusPanel       = $('status-panel');
+const chatHeader        = $('chat-header');
+const memoryHealthBadge = $('memory-health-badge');
 const personalityModal  = $('personality-modal');
 const modalGrid         = $('modal-personality-grid');
 const modalCancel       = $('modal-cancel');
@@ -127,6 +129,8 @@ startBtn.addEventListener('click', async () => {
     // Show game screen
     setupScreen.classList.add('hidden');
     gameScreen.classList.remove('hidden');
+    if (chatHeader) chatHeader.classList.remove('hidden');
+    updateMemoryHealth(data.memory_health);
 
     // Boot avatar with selected personality
     const pData = state.personalities.find(p => p.name === data.personality);
@@ -213,6 +217,23 @@ function handleServerMsg(msg) {
     case 'scene_image':
       showSceneImage(msg.url, msg.caption || '');
       break;
+
+    case 'memory_status':
+      updateMemoryHealth(msg);
+      break;
+  }
+}
+
+function updateMemoryHealth(health) {
+  if (!health) return;
+  if (memoryHealthBadge) {
+    memoryHealthBadge.classList.toggle('hidden', !health.degraded);
+    if (health.degraded && Array.isArray(health.warnings) && health.warnings.length > 0) {
+      memoryHealthBadge.title = health.warnings.join(' | ');
+    }
+  }
+  if (Array.isArray(health.warnings)) {
+    health.warnings.forEach(w => addSystemMsg(`⚠ ${w}`));
   }
 }
 

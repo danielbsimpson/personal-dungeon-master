@@ -259,6 +259,7 @@ async def start_session(body: StartRequest) -> dict:
         "campaign": selected.name,
         "personality": personality.name,
         "personality_slug": personality.slug,
+        "memory_health": _memory_health_payload(memory, consume=False),
     }
 
 
@@ -406,6 +407,8 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
         else:
             await websocket.send_json({"type": "reconnected"})
 
+        last_degraded = await _send_memory_health(websocket, session.memory, last_degraded=False)
+
         # -- Main message loop ---------------------------------------------
         while True:
             msg = await msg_queue.get()
@@ -417,7 +420,9 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
             if msg_type == "message":
                 player_input = msg.get("content", "").strip()
                 if player_input:
-                    await _stream_response(websocket, session, player_input, msg_queue)
+                    last_degraded = await _stream_response(
+                        websocket, session, player_input, msg_queue, last_degraded
+                    )
 
     finally:
         recv_task.cancel()
@@ -433,7 +438,8 @@ async def _stream_response(
     session: SessionState,
     player_input: str,
     msg_queue: asyncio.Queue[dict | None],
-) -> None:
+    last_degraded: bool = False,
+) -> bool:
     """
     Stream a single DM response over the WebSocket.
 
@@ -472,7 +478,37 @@ async def _stream_response(
 
         for result in session.dm.last_roll_results:
             await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
+        last_degraded = await _send_memory_health(websocket, session.memory, last_degraded)
         await websocket.send_json({"type": "done"})
+    return last_degraded
+
+
+def _memory_health_payload(memory, *, consume: bool = False) -> dict:
+    """Build a safe JSON-serialisable memory health payload."""
+    degraded_raw = getattr(memory, "is_degraded", False)
+    degraded = degraded_raw if isinstance(degraded_raw, bool) else False
+    warnings: list[str] = []
+    if consume:
+        consume_fn = getattr(memory, "consume_health_warnings", None)
+        if callable(consume_fn):
+            raw = consume_fn()
+            if isinstance(raw, list):
+                warnings = [str(w) for w in raw]
+    else:
+        issues_raw = getattr(memory, "health_issues", None)
+        if isinstance(issues_raw, dict):
+            warnings = [str(v) for v in issues_raw.values()]
+    return {"degraded": degraded, "warnings": warnings}
+
+
+async def _send_memory_health(
+    websocket: WebSocket, memory, last_degraded: bool
+) -> bool:
+    """Send a ``memory_status`` WebSocket message when warnings or status change."""
+    payload = _memory_health_payload(memory, consume=True)
+    if payload["warnings"] or payload["degraded"] != last_degraded:
+        await websocket.send_json({"type": "memory_status", **payload})
+    return payload["degraded"]
 
 
 # ---------------------------------------------------------------------------

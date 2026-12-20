@@ -152,3 +152,28 @@ class TestCmdScene:
         assert "Arrival in Millhaven" in out
         assert "Scene 2 of 3" in out
         assert "The Old Mill" in out
+
+
+class TestMemoryWarnings:
+    def test_print_memory_warnings_outputs_only_when_degraded(self):
+        from unittest.mock import MagicMock
+
+        mem = MagicMock()
+        mem.consume_health_warnings.side_effect = [
+            [],
+            ["Embedding server unavailable (RuntimeError: down); semantic retrieval is degraded."],
+        ]
+
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            cli._print_memory_warnings(mem)
+            assert buf.getvalue() == ""
+            cli._print_memory_warnings(mem)
+        finally:
+            cli.console = orig
+
+        out = buf.getvalue()
+        assert "Memory degraded" in out
+        assert "Embedding server unavailable" in out

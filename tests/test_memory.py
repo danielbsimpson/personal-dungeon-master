@@ -238,3 +238,260 @@ class TestMemoryManagerResetSession:
         assert not chunks_cache.exists()
         assert not index_cache.exists()
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ticket #4 — background ingestion, compression default, embedding URL, health
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestMemoryBackgroundAndHealth:
+    async def test_record_turn_returns_before_graph_ingestion_finishes(
+        self, tmp_path: Path
+    ) -> None:
+        """record_turn returns immediately while add_episode is still running,
+        and get_context awaits completion before searching."""
+        import asyncio
+
+        manager, mock_graph = _make_manager(tmp_path)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        order: list[str] = []
+
+        async def _slow_add_episode(**_kwargs) -> None:
+            order.append("ingest_start")
+            started.set()
+            await release.wait()
+            order.append("ingest_end")
+
+        async def _search(*_args, **_kwargs) -> str:
+            order.append("search")
+            return "## Remembered Context\n- Done"
+
+        mock_graph.add_episode = AsyncMock(side_effect=_slow_add_episode)
+        mock_graph.search = AsyncMock(side_effect=_search)
+
+        await manager.record_turn("hello", "world", turn=1)
+        await started.wait()
+        assert manager.has_pending_ingestion is True
+        assert "ingest_end" not in order
+
+        ctx_task = asyncio.create_task(manager.get_context("hello", "test_campaign"))
+        await asyncio.sleep(0.02)
+        assert not ctx_task.done()
+        assert "search" not in order
+
+        release.set()
+        ctx = await ctx_task
+        assert ctx == "## Remembered Context\n- Done"
+        assert order == ["ingest_start", "ingest_end", "search"]
+        assert manager.has_pending_ingestion is False
+
+    async def test_end_of_session_awaits_pending_ingestion(
+        self, tmp_path: Path
+    ) -> None:
+        """end_of_session waits for in-flight ingestion even when episodes list is empty."""
+        import asyncio
+
+        from src.config import Settings
+
+        manager, mock_graph = _make_manager(tmp_path)
+        manager._settings = Settings(
+            memory_dir=tmp_path,
+            raptor_enabled=False,
+            memorag_enabled=False,
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = False
+
+        async def _slow_add_episode(**_kwargs) -> None:
+            nonlocal finished
+            started.set()
+            await release.wait()
+            finished = True
+
+        mock_graph.add_episode = AsyncMock(side_effect=_slow_add_episode)
+
+        await manager.record_turn("hi", "there", turn=1)
+        await started.wait()
+        manager._episode_texts.clear()
+
+        end_task = asyncio.create_task(
+            manager.end_of_session(llm_fn=AsyncMock(return_value=""))
+        )
+        await asyncio.sleep(0.02)
+        assert not end_task.done()
+        assert finished is False
+
+        release.set()
+        await end_task
+        assert finished is True
+        assert manager.has_pending_ingestion is False
+
+    async def test_degraded_memory_reporting_and_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        """Embedding, ingestion, and search failures surface warnings without crashing
+        and clear automatically once operations succeed again."""
+        import pytest
+
+        manager, mock_graph = _make_manager(tmp_path)
+        manager._embedder = MagicMock()
+        manager._embedder.create = AsyncMock(side_effect=RuntimeError("embed down"))
+        mock_graph.add_episode = AsyncMock(side_effect=RuntimeError("graph write fail"))
+        mock_graph.search = AsyncMock(side_effect=RuntimeError("graph search fail"))
+
+        assert manager.is_degraded is False
+        assert manager.health_summary() is None
+
+        with pytest.raises(RuntimeError, match="embed down"):
+            await manager.embed(["test"])
+        assert manager.is_degraded is True
+        assert "embeddings" in manager.health_issues
+
+        await manager.record_turn("a", "b", turn=1)
+        await manager.flush_pending()
+        assert "graph_ingest" in manager.health_issues
+
+        ctx = await manager.get_context("q", "test_campaign")
+        assert ctx == ""
+        assert "graph_search" in manager.health_issues
+        assert manager.health_summary() is not None
+
+        warnings = manager.consume_health_warnings()
+        assert len(warnings) == 3
+        # Consumed warnings do not repeat while the exact same failure persists.
+        await manager.record_turn("c", "d", turn=2)
+        await manager.flush_pending()
+        assert manager.consume_health_warnings() == []
+
+        # Recovery clears each issue.
+        manager._embedder.create = AsyncMock(return_value=[[1.0, 0.0]])
+        mock_graph.add_episode = AsyncMock(return_value=None)
+        mock_graph.search = AsyncMock(return_value="ok")
+        await manager.embed(["test"])
+        await manager.record_turn("e", "f", turn=3)
+        await manager.get_context("q", "test_campaign")
+        assert manager.is_degraded is False
+        assert manager.health_issues == {}
+        assert manager.health_summary() is None
+
+
+class TestEmbeddingAndCompressionSettings:
+    def test_compression_disabled_by_default_and_opt_in_via_env(
+        self, monkeypatch
+    ) -> None:
+        from src.config import Settings
+
+        monkeypatch.delenv("COMPRESSION_ENABLED", raising=False)
+        default_cfg = Settings()
+        assert default_cfg.compression_enabled is False
+
+        monkeypatch.setenv("COMPRESSION_ENABLED", "true")
+        enabled_cfg = Settings()
+        assert enabled_cfg.compression_enabled is True
+
+    def test_graphiti_factory_uses_custom_embedding_base_url(self) -> None:
+        from src.config import Settings
+        from src.dm.memory.graphiti_factory import build_graphiti_clients
+
+        cfg = Settings(
+            llamacpp_base_url="http://localhost:8080/",
+            embedding_base_url="http://localhost:8081/",
+            embedding_model="nomic-embed-text",
+            embedding_dim=768,
+            dm_model="llama3",
+        )
+        with (
+            patch("src.dm.memory.graphiti_factory.OpenAIGenericClient") as mock_llm_cls,
+            patch("src.dm.memory.graphiti_factory.OpenAIEmbedder") as mock_emb_cls,
+        ):
+            build_graphiti_clients(cfg)
+
+        assert mock_llm_cls.call_args.kwargs["config"].base_url == "http://localhost:8080/v1"
+        assert mock_emb_cls.call_args.kwargs["config"].base_url == "http://localhost:8081/v1"
+
+    def test_graphiti_factory_falls_back_to_llamacpp_base_url(self) -> None:
+        from src.config import Settings
+        from src.dm.memory.graphiti_factory import build_graphiti_clients
+
+        cfg = Settings(
+            llamacpp_base_url="http://localhost:8080/v1/",
+            embedding_base_url="   ",
+            embedding_model="nomic-embed-text",
+            embedding_dim=768,
+            dm_model="llama3",
+        )
+        with (
+            patch("src.dm.memory.graphiti_factory.OpenAIGenericClient") as mock_llm_cls,
+            patch("src.dm.memory.graphiti_factory.OpenAIEmbedder") as mock_emb_cls,
+        ):
+            build_graphiti_clients(cfg)
+
+        assert mock_llm_cls.call_args.kwargs["config"].base_url == "http://localhost:8080/v1"
+        assert mock_emb_cls.call_args.kwargs["config"].base_url == "http://localhost:8080/v1"
+
+    async def test_build_system_prompt_respects_memory_compression_setting(self) -> None:
+        from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+        from src.config import Settings
+        from src.dm.context_builder import build_system_prompt
+        from src.rules.loader import RulesReference
+
+        campaign = ParsedCampaign(
+            summary="Summary",
+            characters=[
+                Character(
+                    name="Aldric",
+                    character_class="Fighter",
+                    level=1,
+                    hit_points=10,
+                    armor_class=14,
+                    speed=30,
+                    proficiency_bonus=2,
+                    passive_perception=10,
+                    ability_scores=AbilityScores(),
+                    raw_markdown="",
+                )
+            ],
+            creatures=[],
+            scenes=["Scene 1"],
+            scene_titles=["Scene 1"],
+            raw_book="Scene 1",
+            chunks=[MagicMock()],
+            index=MagicMock(chunk_embeddings=[[1.0]]),
+        )
+        campaign.index.retrieve.return_value = [MagicMock()]
+        rules = RulesReference(edition="5e", sections={"core": "core"})
+
+        def _make_mem(compression_enabled: bool) -> MagicMock:
+            mem = MagicMock()
+            mem._settings = Settings(compression_enabled=compression_enabled)
+            mem.campaign_progress = 0
+            mem.embed = AsyncMock(return_value=[[1.0]])
+            mem.get_context = AsyncMock(return_value="")
+            return mem
+
+        llm_fn = AsyncMock(return_value="compressed")
+        with (
+            patch(
+                "src.dm.context_builder.extract_segments",
+                return_value=["Original segment"],
+            ),
+            patch(
+                "src.dm.context_builder.compress",
+                new_callable=AsyncMock,
+                return_value="Compressed segment",
+            ) as mock_compress,
+        ):
+            prompt_off = await build_system_prompt(
+                campaign, rules, _make_mem(False), current_text="look", llm_fn=llm_fn
+            )
+            assert mock_compress.await_count == 0
+            assert "Original segment" in prompt_off
+
+            prompt_on = await build_system_prompt(
+                campaign, rules, _make_mem(True), current_text="look", llm_fn=llm_fn
+            )
+            assert mock_compress.await_count == 1
+            assert "Compressed segment" in prompt_on
+
