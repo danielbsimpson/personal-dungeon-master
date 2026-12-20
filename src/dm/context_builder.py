@@ -123,6 +123,10 @@ once the roll result is provided to you.
 means in the story. A high roll is a success; a low roll is a failure or complication. \
 React to the result in character — your personality determines how you describe \
 triumph and failure.
+- Never decide, narrate, or speak on behalf of the player character(s) — only describe \
+the world, NPCs, and the outcomes of actions the player explicitly declared.
+- When not pausing for a [ROLL: ...] tag, end your turn by handing agency back to \
+the player to decide what they do next.
 - Keep responses immersive and appropriately paced. Match the campaign's tone.
 - Address the player in second person ("You see...", "You hear...").
 - When NPCs speak, use dialogue with quotation marks and in-character voice.
@@ -130,9 +134,25 @@ triumph and failure.
 """
 
 
+def _ability_mod(score: int) -> str:
+    """Format a D&D ability modifier string from an ability score (e.g. ``+3``)."""
+    return f"{(score - 10) // 2:+d}"
+
+
+def _format_ability_scores(ab) -> str:
+    """Format an AbilityScores model with scores and modifiers."""
+    return (
+        f"STR {ab.strength} ({_ability_mod(ab.strength)})  "
+        f"DEX {ab.dexterity} ({_ability_mod(ab.dexterity)})  "
+        f"CON {ab.constitution} ({_ability_mod(ab.constitution)})  "
+        f"INT {ab.intelligence} ({_ability_mod(ab.intelligence)})  "
+        f"WIS {ab.wisdom} ({_ability_mod(ab.wisdom)})  "
+        f"CHA {ab.charisma} ({_ability_mod(ab.charisma)})"
+    )
+
+
 def _format_character(char: Character) -> str:
-    """Format a :class:`Character` into a concise text block for the system prompt."""
-    ab = char.ability_scores
+    """Format a :class:`Character` into a concise, mechanically complete prompt block."""
     class_line = char.character_class
     if char.subclass:
         class_line += f" ({char.subclass})"
@@ -148,21 +168,52 @@ def _format_character(char: Character) -> str:
             f"|  Passive Perception: {char.passive_perception}"
         ),
         "",
-        (
-            f"STR {ab.strength}  DEX {ab.dexterity}  CON {ab.constitution}  "
-            f"INT {ab.intelligence}  WIS {ab.wisdom}  CHA {ab.charisma}"
-        ),
+        _format_ability_scores(char.ability_scores),
     ]
-    if char.equipment:
-        lines.append(
-            "**Equipment:** " + ", ".join(e["item"] for e in char.equipment)
-        )
-    if char.features:
-        lines.append(
-            "**Features:** " + ", ".join(f["name"] for f in char.features)
-        )
+    if char.saving_throws:
+        saves = ", ".join(f"{name} {bonus:+d}" for name, bonus in char.saving_throws.items())
+        lines.append(f"**Saving Throws:** {saves}")
+    if char.skills:
+        skills = ", ".join(f"{name} {bonus:+d}" for name, bonus in char.skills.items())
+        lines.append(f"**Skills (Proficient):** {skills}")
+
+    spell_header_parts: list[str] = []
+    if char.spellcasting_ability:
+        spell_header_parts.append(char.spellcasting_ability)
+    if char.spell_save_dc:
+        spell_header_parts.append(f"Save DC {char.spell_save_dc}")
+    if char.spell_attack_bonus:
+        spell_header_parts.append(f"Spell Attack {char.spell_attack_bonus:+d}")
+    if spell_header_parts:
+        lines.append("**Spellcasting:** " + " | ".join(spell_header_parts))
+    if char.spell_slots:
+        slots = ", ".join(f"{lvl}: {count}" for lvl, count in char.spell_slots.items())
+        lines.append(f"**Spell Slots:** {slots}")
+    if char.cantrips:
+        lines.append("**Cantrips:** " + ", ".join(char.cantrips))
     if char.spells_prepared:
         lines.append("**Spells Prepared:** " + ", ".join(char.spells_prepared))
+
+    if char.equipment:
+        eq_parts: list[str] = []
+        for e in char.equipment:
+            item = e.get("item", "")
+            notes = e.get("notes", "").strip()
+            if item:
+                eq_parts.append(f"{item} ({notes})" if notes else item)
+        if eq_parts:
+            lines.append("**Equipment:** " + ", ".join(eq_parts))
+
+    if char.features:
+        lines.append("**Features:**")
+        for f in char.features:
+            name = f.get("name", "").strip()
+            desc = f.get("description", "").strip()
+            if name and desc:
+                lines.append(f"- **{name}:** {desc}")
+            elif name:
+                lines.append(f"- **{name}**")
+
     return "\n".join(lines)
 
 
@@ -176,19 +227,77 @@ def _format_party(characters: list[Character]) -> str:
     )
 
 
-def _format_creatures(creatures: list[Creature]) -> str:
-    """Format the creature list into a concise reference block."""
+def _format_creature(c: Creature, *, compact: bool = False) -> str:
+    """Format a single :class:`Creature` stat block for the system prompt."""
+    type_parts = " ".join(p for p in (c.size, c.creature_type) if p).strip()
+    header = f"### {c.name}"
+    if type_parts:
+        header += f" ({type_parts})"
+    if c.encounter_location:
+        header += f" — {c.encounter_location}"
+
+    lines = [header]
+
+    stat_parts: list[str] = []
+    if c.ac:
+        stat_parts.append(f"AC {c.ac}")
+    if c.hit_points_raw or c.hit_points:
+        stat_parts.append(f"HP {c.hit_points_raw or c.hit_points}")
+    if c.speed:
+        stat_parts.append(f"Speed {c.speed}")
+    if c.challenge:
+        stat_parts.append(f"CR {c.challenge}")
+    if stat_parts:
+        lines.append(" | ".join(stat_parts))
+
+    if compact:
+        if c.actions:
+            action_names = ", ".join(a["name"] for a in c.actions if a.get("name"))
+            if action_names:
+                lines.append(f"**Actions:** {action_names}")
+        return "\n".join(lines)
+
+    if c.ability_scores is not None:
+        lines.append(_format_ability_scores(c.ability_scores))
+    if c.saving_throws:
+        lines.append("**Saving Throws:** " + ", ".join(c.saving_throws))
+    if c.damage_immunities:
+        lines.append("**Damage Immunities:** " + ", ".join(c.damage_immunities))
+    if c.condition_immunities:
+        lines.append("**Condition Immunities:** " + ", ".join(c.condition_immunities))
+    if c.senses:
+        lines.append("**Senses:** " + ", ".join(c.senses))
+    if c.flavor_text:
+        lines.append(c.flavor_text.strip())
+    if c.traits:
+        lines.append("**Traits:**")
+        for t in c.traits:
+            name = t.get("name", "").strip()
+            desc = t.get("description", "").strip()
+            if name and desc:
+                lines.append(f"- **{name}:** {desc}")
+            elif name:
+                lines.append(f"- **{name}**")
+    if c.actions:
+        lines.append("**Actions:**")
+        for a in c.actions:
+            name = a.get("name", "").strip()
+            desc = a.get("description", "").strip()
+            if name and desc:
+                lines.append(f"- **{name}:** {desc}")
+            elif name:
+                lines.append(f"- **{name}**")
+    if c.encounter_notes:
+        lines.append(f"**Encounter Notes:** {c.encounter_notes.strip()}")
+
+    return "\n".join(lines)
+
+
+def _format_creatures(creatures: list[Creature], *, compact: bool = False) -> str:
+    """Format the creature list into a reference block for the system prompt."""
     if not creatures:
         return "(No creatures defined for this campaign.)"
-    parts: list[str] = []
-    for c in creatures:
-        header = f"### {c.name}"
-        if c.creature_type:
-            header += f" ({c.creature_type})"
-        parts.append(header)
-        if c.flavor_text:
-            parts.append(c.flavor_text.strip())
-    return "\n\n".join(parts)
+    return "\n\n".join(_format_creature(c, compact=compact) for c in creatures)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -341,7 +450,10 @@ async def build_system_prompt(
 
     prompt = "\n\n---\n\n".join(static_sections)
 
-    # Token budget guard: truncate the book section if over budget
+    # Token budget guard: truncate book text first, then compact creatures if
+    # still over budget — never drop critical character mechanics.
+    sep = "\n\n---\n\n"
+    budget_chars = token_budget * _CHARS_PER_TOKEN
     estimated_tokens = len(prompt) // _CHARS_PER_TOKEN
     if estimated_tokens > token_budget:
         log.warning(
@@ -350,34 +462,65 @@ async def build_system_prompt(
             estimated_tokens,
             token_budget,
         )
-        static_chars = sum(
-            len(s)
-            for s in [
+        other_sections = [
+            persona_section,
+            rules_section,
+            summary_section,
+            char_section,
+            creatures_section,
+        ]
+        if memory_section:
+            other_sections.append(memory_section)
+        sep_chars = len(sep) * len(other_sections)
+        book_header = "## CAMPAIGN BOOK (revealed scenes — truncated)\n\n[...earlier content omitted...]\n\n"
+        static_chars = sum(len(s) for s in other_sections) + sep_chars + len(book_header)
+        allowed_book_chars = budget_chars - static_chars
+
+        if allowed_book_chars < 200 and campaign.creatures:
+            log.warning(
+                "System prompt still over budget after truncating book text; "
+                "compacting creature reference while preserving character mechanics."
+            )
+            creatures_section = (
+                f"## CREATURE REFERENCE (compact)\n\n"
+                f"{_format_creatures(campaign.creatures, compact=True)}"
+            )
+            other_sections[4] = creatures_section
+            static_chars = sum(len(s) for s in other_sections) + sep_chars + len(book_header)
+            allowed_book_chars = budget_chars - static_chars
+
+        allowed_book_chars = max(0, allowed_book_chars)
+        if allowed_book_chars >= 200 and book_text.strip():
+            truncated_book = book_text[-allowed_book_chars:]
+            book_section = f"{book_header}{truncated_book.strip()}"
+            sections = [
+                persona_section,
+                rules_section,
+                summary_section,
+                char_section,
+                creatures_section,
+                book_section,
+            ]
+        elif allowed_book_chars > 0 and book_text.strip():
+            book_section = f"{book_header}{book_text[-allowed_book_chars:].strip()}"
+            sections = [
+                persona_section,
+                rules_section,
+                summary_section,
+                char_section,
+                creatures_section,
+                book_section,
+            ]
+        else:
+            sections = [
                 persona_section,
                 rules_section,
                 summary_section,
                 char_section,
                 creatures_section,
             ]
-        )
-        sep_chars = len("\n\n---\n\n") * len(static_sections)
-        budget_chars = token_budget * _CHARS_PER_TOKEN
-        allowed_book_chars = max(200, budget_chars - static_chars - sep_chars)
-        truncated_book = book_text[-allowed_book_chars:]
-        book_section = (
-            f"## CAMPAIGN BOOK (revealed scenes — truncated)\n\n"
-            f"[...earlier content omitted...]\n\n{truncated_book.strip()}"
-        )
-        static_sections = [
-            persona_section,
-            rules_section,
-            summary_section,
-            char_section,
-            creatures_section,
-            book_section,
-        ]
         if memory_section:
-            static_sections.append(memory_section)
-        prompt = "\n\n---\n\n".join(static_sections)
+            sections.append(memory_section)
+        prompt = sep.join(sections)
 
     return prompt

@@ -200,6 +200,82 @@ class TestBuildSystemPrompt:
 
         assert "COMBAT" in prompt.upper()
 
+    async def test_example_campaign_prompt_includes_full_creature_stats_and_character_mechanics(self):
+        from src.campaign.loader import load_campaigns
+        from src.campaign.parser import parse_campaign
+
+        meta = next(c for c in load_campaigns() if c.name == "example-campaign")
+        campaign = parse_campaign(meta)
+        rules = _make_rules()
+        memory = _make_memory(progress=2)
+
+        prompt = await build_system_prompt(
+            campaign, rules, memory, state=NarrativeState.COMBAT
+        )
+
+        # Full creature mechanics (Coldstone's Warden & Vault Ooze)
+        assert "AC 20" in prompt
+        assert "60" in prompt
+        assert "Magic Resistance" in prompt
+        assert "Spell Immunity" in prompt
+        assert "Longsword" in prompt
+        assert "+6 to hit" in prompt
+        assert "DC 12 Insight" in prompt
+        assert "AC 8" in prompt
+        assert "Pseudopod" in prompt
+
+        # Full character mechanics (Torben Ashford)
+        assert "Arcana +5" in prompt
+        assert "Intelligence +5" in prompt
+        assert "Save DC 13" in prompt
+        assert "Spell Attack +5" in prompt
+        assert "1st: 3" in prompt
+        assert "Mage Hand" in prompt
+        assert "Quarterstaff (1d6 bludgeoning" in prompt
+        assert "Portent" in prompt
+        assert "7" in prompt and "14" in prompt
+
+    async def test_prompt_includes_anti_godmoding_rules(self):
+        campaign = _make_campaign()
+        rules = _make_rules()
+        memory = _make_memory()
+
+        prompt = await build_system_prompt(campaign, rules, memory)
+        lower = prompt.lower()
+        assert "never decide" in lower
+        assert "player character" in lower
+        assert "next action" in lower or "what they do next" in lower
+
+    async def test_tight_token_budget_preserves_character_mechanics_and_respects_budget(self):
+        from src.campaign.loader import load_campaigns
+        from src.campaign.parser import parse_campaign
+
+        meta = next(c for c in load_campaigns() if c.name == "example-campaign")
+        campaign = parse_campaign(meta)
+        rules = _make_rules()
+        memory = _make_memory(
+            progress=2,
+            search_result="## Remembered Context\n- " + ("Remember this fact. " * 20),
+        )
+
+        # Give a tight budget well below the full ~4676-token prompt that forces
+        # book truncation and creature compaction while leaving room for core sections.
+        tight_budget = 1_900
+        prompt = await build_system_prompt(
+            campaign,
+            rules,
+            memory,
+            state=NarrativeState.EXPLORATION,
+            token_budget=tight_budget,
+        )
+
+        # Character mechanics must remain intact.
+        assert "Arcana +5" in prompt
+        assert "Save DC 13" in prompt
+        assert "Portent" in prompt
+        # Truncated prompt should fit within the tight budget (allow small margin for headers).
+        assert len(prompt) // 4 <= tight_budget + 50
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TestDungeonMaster
