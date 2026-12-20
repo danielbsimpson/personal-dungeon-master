@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -78,15 +79,28 @@ def _normalize_slot_level(raw: str) -> str:
     return _ORDINALS[int(m.group(1))]
 
 
+def _item_name(entry: dict[str, str]) -> str:
+    """Return the display name of an equipment entry."""
+    return (entry.get("item") or entry.get("name") or "").strip()
+
+
+def _pop_case_insensitive(items: list[str], target: str) -> str | None:
+    """Remove and return the first case-insensitive match for *target*, if any."""
+    target_lower = target.lower()
+    idx = next((i for i, val in enumerate(items) if val.lower() == target_lower), None)
+    return items.pop(idx) if idx is not None else None
+
+
 def effective_inventory(
     char: Character, state: CharacterLiveState
 ) -> list[dict[str, str]]:
-    """Return base equipment minus removals plus loot additions."""
-    removed_lower = {name.lower() for name in state.inventory_removed}
+    """Return base equipment minus removals (one-for-one) plus loot additions."""
+    remaining_removals = Counter(name.lower() for name in state.inventory_removed)
     items: list[dict[str, str]] = []
     for entry in char.equipment:
-        item_name = entry.get("item") or entry.get("name") or ""
-        if item_name.strip().lower() in removed_lower:
+        key = _item_name(entry).lower()
+        if remaining_removals.get(key, 0) > 0:
+            remaining_removals[key] -= 1
             continue
         items.append(dict(entry))
     for added in state.inventory_added:
@@ -208,7 +222,7 @@ class CharacterStateStore:
         state = self.ensure(char)
         inv = effective_inventory(char, state)
         data = state.model_dump()
-        data["inventory"] = [e.get("item") or e.get("name") or "" for e in inv]
+        data["inventory"] = [_item_name(e) for e in inv]
         data["equipment"] = inv
         return data
 
@@ -348,13 +362,9 @@ class CharacterStateStore:
                 f"{char.name} conditions: {', '.join(state.conditions)}.",
             )
 
-        idx = next(
-            (i for i, c in enumerate(state.conditions) if c.lower() == name.lower()),
-            None,
-        )
-        if idx is None:
+        removed = _pop_case_insensitive(state.conditions, name)
+        if removed is None:
             raise ValueError(f"{char.name} does not have condition '{name}'.")
-        removed = state.conditions.pop(idx)
         self.save()
         summary = ", ".join(state.conditions) if state.conditions else "none"
         return self._result(
@@ -442,16 +452,8 @@ class CharacterStateStore:
 
         target_lower = target.lower()
         if action == "add":
-            rem_idx = next(
-                (
-                    i
-                    for i, name in enumerate(state.inventory_removed)
-                    if name.lower() == target_lower
-                ),
-                None,
-            )
-            if rem_idx is not None:
-                restored = state.inventory_removed.pop(rem_idx)
+            restored = _pop_case_insensitive(state.inventory_removed, target)
+            if restored is not None:
                 self.save()
                 return self._result(
                     char, f"Restored '{restored}' to {char.name}'s inventory."
@@ -462,34 +464,26 @@ class CharacterStateStore:
                 char, f"Added '{target}' to {char.name}'s inventory."
             )
 
-        # remove
-        add_idx = next(
-            (
-                i
-                for i, name in enumerate(state.inventory_added)
-                if name.lower() == target_lower
-            ),
-            None,
-        )
-        if add_idx is not None:
-            removed = state.inventory_added.pop(add_idx)
+        # remove — consume one matching added item first, then one matching base item
+        removed = _pop_case_insensitive(state.inventory_added, target)
+        if removed is not None:
             self.save()
             return self._result(
                 char, f"Removed '{removed}' from {char.name}'s inventory."
             )
 
-        removed_lower = {name.lower() for name in state.inventory_removed}
-        base_item = next(
-            (
-                (entry.get("item") or entry.get("name") or "")
-                for entry in char.equipment
-                if (entry.get("item") or entry.get("name") or "").strip().lower()
-                == target_lower
-                and (entry.get("item") or entry.get("name") or "").strip().lower()
-                not in removed_lower
-            ),
-            None,
-        )
+        removed_counts = Counter(name.lower() for name in state.inventory_removed)
+        base_item: str | None = None
+        for entry in char.equipment:
+            name = _item_name(entry)
+            key = name.lower()
+            if key != target_lower:
+                continue
+            if removed_counts.get(key, 0) > 0:
+                removed_counts[key] -= 1
+                continue
+            base_item = name
+            break
         if base_item is not None:
             state.inventory_removed.append(base_item)
             self.save()
@@ -515,12 +509,8 @@ class CharacterStateStore:
         if not text:
             raise ValueError("Note cannot be empty.")
         state = self.ensure(char)
-        idx = next(
-            (i for i, n in enumerate(state.notes) if n.lower() == text.lower()),
-            None,
-        )
-        if idx is None:
+        removed = _pop_case_insensitive(state.notes, text)
+        if removed is None:
             raise ValueError(f"Note '{text}' not found for {char.name}.")
-        removed = state.notes.pop(idx)
         self.save()
         return self._result(char, f"Removed note from {char.name}: {removed}")

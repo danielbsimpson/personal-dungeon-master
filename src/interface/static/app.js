@@ -539,6 +539,9 @@ function appendStatusCard(char) {
   const invBlock = items.length
     ? `<div style="margin-top:.5rem;font-size:.85rem;color:var(--text-dim)"><strong>Inventory:</strong> ${items.join(', ')}</div>`
     : '';
+  const notesBlock = Array.isArray(char.notes) && char.notes.length
+    ? `<div style="margin-top:.35rem;font-size:.85rem;color:var(--text-dim)"><strong>Notes:</strong> ${char.notes.join(' | ')}</div>`
+    : '';
   const div = document.createElement('div');
   div.className = 'info-card';
   div.innerHTML = `
@@ -563,6 +566,7 @@ function appendStatusCard(char) {
       }).join('')}
     </div>
     ${invBlock}
+    ${notesBlock}
   `;
   chatLog.appendChild(div);
   scrollToBottom();

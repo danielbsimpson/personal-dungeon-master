@@ -558,9 +558,11 @@ def test_command_fullreset_uses_dm_full_reset(session_client):
     client, sid = session_client
     from src.interface.web import _sessions
 
-    dm = _sessions[sid].dm
-    dm.full_reset = AsyncMock()
+    session = _sessions[sid]
+    session.started = True
+    session.dm.full_reset = AsyncMock()
     resp = client.post(f"/session/{sid}/command", json={"command": "fullreset"})
     assert resp.status_code == 200
     assert resp.json()["command"] == "fullreset"
-    dm.full_reset.assert_awaited_once()
+    assert session.started is False
+    session.dm.full_reset.assert_awaited_once()

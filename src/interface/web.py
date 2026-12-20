@@ -367,6 +367,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             await reset_fn()
         else:
             await session.memory.full_reset()
+        session.started = False
         return {"command": "fullreset"}
 
     if cmd == "save":
@@ -653,39 +654,7 @@ def _character_to_dict(
     char, live_state: CharacterLiveState | None = None
 ) -> dict:
     scores = char.ability_scores
-    if live_state is not None:
-        equipment = effective_inventory(char, live_state)
-        data = {
-            "name": char.name,
-            "race": char.race,
-            "character_class": char.character_class,
-            "subclass": char.subclass,
-            "level": char.level,
-            "hit_points": live_state.current_hp,
-            "max_hit_points": live_state.max_hp,
-            "temp_hp": live_state.temp_hp,
-            "armor_class": char.armor_class,
-            "speed": char.speed,
-            "proficiency_bonus": char.proficiency_bonus,
-            "passive_perception": char.passive_perception,
-            "spell_slots": dict(live_state.spell_slots),
-            "max_spell_slots": dict(live_state.max_spell_slots),
-            "conditions": list(live_state.conditions),
-            "gold": live_state.gold,
-            "inventory": [e.get("item") or e.get("name") or "" for e in equipment],
-            "notes": list(live_state.notes),
-            "ability_scores": {
-                "strength": scores.strength,
-                "dexterity": scores.dexterity,
-                "constitution": scores.constitution,
-                "intelligence": scores.intelligence,
-                "wisdom": scores.wisdom,
-                "charisma": scores.charisma,
-            },
-            "equipment": equipment,
-        }
-        return data
-    return {
+    data: dict = {
         "name": char.name,
         "race": char.race,
         "character_class": char.character_class,
@@ -706,6 +675,21 @@ def _character_to_dict(
         },
         "equipment": char.equipment[:10],
     }
+    if live_state is not None:
+        equipment = effective_inventory(char, live_state)
+        data.update({
+            "hit_points": live_state.current_hp,
+            "max_hit_points": live_state.max_hp,
+            "temp_hp": live_state.temp_hp,
+            "spell_slots": dict(live_state.spell_slots),
+            "max_spell_slots": dict(live_state.max_spell_slots),
+            "conditions": list(live_state.conditions),
+            "gold": live_state.gold,
+            "inventory": [e.get("item") or e.get("name") or "" for e in equipment],
+            "notes": list(live_state.notes),
+            "equipment": equipment,
+        })
+    return data
 
 
 def _party_to_dict(

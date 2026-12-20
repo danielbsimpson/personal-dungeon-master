@@ -522,3 +522,22 @@ def test_character_live_state_model_defaults() -> None:
     assert s.temp_hp == 0
     assert s.spell_slots == {}
     assert s.conditions == []
+
+
+def test_removing_one_duplicate_base_item_keeps_the_other(tmp_path: Path) -> None:
+    char = _wizard().model_copy(
+        update={
+            "equipment": [
+                {"item": "Dagger", "notes": "1d4"},
+                {"item": "Dagger", "notes": "1d4"},
+            ]
+        }
+    )
+    store = CharacterStateStore(tmp_path)
+    store.apply_loot(char, "remove Dagger")
+    inv = effective_inventory(char, store.ensure(char))
+    assert [e["item"] for e in inv] == ["Dagger"]
+    store.apply_loot(char, "remove Dagger")
+    assert effective_inventory(char, store.ensure(char)) == []
+    with pytest.raises(ValueError, match="not found"):
+        store.apply_loot(char, "remove Dagger")

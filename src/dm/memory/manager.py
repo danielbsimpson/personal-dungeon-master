@@ -608,9 +608,11 @@ class MemoryManager:
         # Rebuild RAPTOR tree (retaining prior session leaves)
         await self.rebuild_raptor(llm_fn)
 
-        # Fold processed episodes into prior history and clear buffer so
-        # subsequent end_of_session() calls without new turns are no-ops.
-        self._prior_raptor_episodes.extend(self._episode_texts)
+        # Fold processed episodes into prior history only when RAPTOR rebuilt
+        # with them; always clear _episode_texts so repeated end_of_session()
+        # calls without new turns stay idempotent.
+        if self._raptor_includes_current_buffer:
+            self._prior_raptor_episodes.extend(self._episode_texts)
         self._episode_texts.clear()
         self._raptor_includes_current_buffer = False
 
