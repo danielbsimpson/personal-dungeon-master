@@ -2,6 +2,10 @@
 Campaign validator — checks a campaign folder for structural correctness and
 common authoring issues before running a session.
 
+Uses the same required-file rules and parser functions as the runtime loader
+and parser so validation accurately predicts whether a campaign will play
+cleanly.
+
 Usage
 -----
     python scripts/validate_campaign.py campaigns/my-campaign
@@ -19,6 +23,18 @@ import re
 import sys
 from pathlib import Path
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from src.campaign.loader import _REQUIRED_FILES  # noqa: E402
+from src.campaign.parser import (  # noqa: E402
+    has_structured_scene_headings,
+    parse_characters,
+    parse_creatures,
+    split_scenes,
+)
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -27,19 +43,14 @@ _OK = "[OK]"
 _WARN = "[WARN]"
 _ERR = "[ERR]"
 
-# Accepted filenames for each required file (singular/plural variants).
-_REQUIRED_ALTERNATIVES: list[tuple[str, ...]] = [
-    ("README.md",),
-    ("character.md", "characters.md"),
-    ("creature.md", "creatures.md"),
-]
-
-# Section-header pattern used by the spoiler guard (lines starting with ##).
-_SCENE_HEADER_RE = re.compile(r"^#{2}\s+.+", re.MULTILINE)
-
 # Reasonable ability-score range for D&D 5e (includes racial bonuses & magic).
 _SCORE_MIN = 1
 _SCORE_MAX = 30
+
+_PLURAL_MISMATCHES: dict[str, str] = {
+    "character.md": "characters.md",
+    "creature.md": "creatures.md",
+}
 
 
 def _print(tag: str, msg: str) -> None:
@@ -52,15 +63,21 @@ def _print(tag: str, msg: str) -> None:
 
 
 def _check_required_files(folder: Path) -> list[str]:
-    """Return error messages for any required file that is absent."""
+    """Return error messages for any required file missing per loader rules."""
     errors: list[str] = []
-    for alternatives in _REQUIRED_ALTERNATIVES:
-        if not any((folder / name).exists() for name in alternatives):
-            # Report the canonical (first) name in the error message.
-            errors.append(f"Missing required file: {alternatives[0]}")
+    for required in sorted(_REQUIRED_FILES):
+        if not (folder / required).is_file():
+            plural = _PLURAL_MISMATCHES.get(required)
+            if plural and (folder / plural).is_file():
+                errors.append(
+                    f"Missing required file: {required} "
+                    f"(found '{plural}', but loader requires '{required}')"
+                )
+            else:
+                errors.append(f"Missing required file: {required}")
     # Campaign book: must have a .txt whose stem matches the folder name.
     txt = folder / f"{folder.name}.txt"
-    if not txt.exists():
+    if not txt.is_file():
         errors.append(
             f"Missing campaign book: {folder.name}.txt  "
             "(must match the folder name)"
@@ -71,7 +88,7 @@ def _check_required_files(folder: Path) -> list[str]:
 def _check_readme(folder: Path) -> list[str]:
     """Check README.md is non-empty and has at least a heading."""
     path = folder / "README.md"
-    if not path.exists():
+    if not path.is_file():
         return []  # Already caught by required-files check.
     text = path.read_text(encoding="utf-8").strip()
     errors: list[str] = []
@@ -82,37 +99,69 @@ def _check_readme(folder: Path) -> list[str]:
     return errors
 
 
+def _check_npcs(folder: Path) -> list[str]:
+    """Check optional npcs.md is non-empty when present."""
+    path = folder / "npcs.md"
+    if not path.is_file():
+        return []
+    if not path.read_text(encoding="utf-8").strip():
+        return ["npcs.md is empty."]
+    return []
+
+
 def _check_character(folder: Path) -> tuple[list[str], list[str]]:
     """
-    Check character.md (or characters.md) for required fields.
+    Validate character.md using the runtime ``parse_characters`` parser.
 
     Returns (errors, warnings).
     """
     path = folder / "character.md"
-    if not path.exists():
-        path = folder / "characters.md"
-    if not path.exists():
+    if not path.is_file():
         return [], []
     text = path.read_text(encoding="utf-8")
     errors: list[str] = []
     warnings: list[str] = []
 
-    # Required fields (case-insensitive key search)
-    for required in ("name", "class", "level", "hp", "hit points", "ac", "armor class"):
-        if required.lower() not in text.lower():
-            warnings.append(f"character.md: could not find '{required}' field.")
+    if not text.strip():
+        errors.append("character.md is empty.")
+        return errors, warnings
 
-    # Ability scores: extract integers from STR/DEX/CON/INT/WIS/CHA rows
-    score_pattern = re.compile(
-        r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|"
-    )
-    for match in score_pattern.finditer(text):
-        scores = [int(v) for v in match.groups()]
-        for score in scores:
+    characters = parse_characters(text)
+    if not characters:
+        errors.append("character.md: no playable characters could be parsed.")
+        return errors, warnings
+
+    for char in characters:
+        label = char.name or "(unnamed)"
+        if not char.name or char.name == "Unknown":
+            errors.append("character.md: character is missing a valid name heading.")
+        if not char.character_class.strip():
+            errors.append(f"character.md: '{label}' is missing a Class field.")
+        if char.level < 1:
+            errors.append(f"character.md: '{label}' has invalid Level ({char.level}).")
+        if char.hit_points <= 0:
+            errors.append(
+                f"character.md: '{label}' has invalid Hit Points ({char.hit_points}); "
+                "must be > 0."
+            )
+        if char.armor_class <= 0:
+            errors.append(
+                f"character.md: '{label}' has invalid Armor Class ({char.armor_class})."
+            )
+
+        ab = char.ability_scores
+        for stat_name, score in (
+            ("STR", ab.strength),
+            ("DEX", ab.dexterity),
+            ("CON", ab.constitution),
+            ("INT", ab.intelligence),
+            ("WIS", ab.wisdom),
+            ("CHA", ab.charisma),
+        ):
             if not (_SCORE_MIN <= score <= _SCORE_MAX):
                 warnings.append(
-                    f"character.md: ability score {score} is outside the "
-                    f"valid D&D 5e range ({_SCORE_MIN}–{_SCORE_MAX})."
+                    f"character.md: '{label}' {stat_name} score {score} is outside "
+                    f"the valid D&D 5e range ({_SCORE_MIN}–{_SCORE_MAX})."
                 )
 
     return errors, warnings
@@ -120,15 +169,12 @@ def _check_character(folder: Path) -> tuple[list[str], list[str]]:
 
 def _check_creatures(folder: Path) -> tuple[list[str], list[str]]:
     """
-    Check creatures.md for minimum content.
+    Validate creature.md using the runtime ``parse_creatures`` parser.
 
     Returns (errors, warnings).
     """
-    # Accept both 'creature.md' and 'creatures.md'.
-    path = folder / "creatures.md"
-    if not path.exists():
-        path = folder / "creature.md"
-    if not path.exists():
+    path = folder / "creature.md"
+    if not path.is_file():
         return [], []
 
     text = path.read_text(encoding="utf-8")
@@ -136,45 +182,37 @@ def _check_creatures(folder: Path) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
 
     if not text.strip():
-        errors.append("creatures.md is empty.")
+        errors.append("creature.md is empty.")
         return errors, warnings
 
-    # Each creature entry should start with a ## heading.
-    creature_headers = re.findall(r"^##\s+(.+)", text, re.MULTILINE)
-    if not creature_headers:
+    creatures = parse_creatures(text)
+    if not creatures:
         warnings.append(
-            "creatures.md: no '## Creature Name' headings found. "
-            "Each creature should start with a level-2 heading."
+            "creature.md: no creature stat blocks could be parsed."
         )
-    else:
-        warnings += [
-            f"creatures.md: creature '{h}' has no HP value."
-            for h in creature_headers
-            if "hp" not in _section_below(text, h).lower()
-            and "hit point" not in _section_below(text, h).lower()
-        ]
+        return errors, warnings
+
+    for creature in creatures:
+        if creature.hit_points <= 0:
+            warnings.append(
+                f"creature.md: creature '{creature.name}' has no valid HP value."
+            )
+        if creature.ac <= 0:
+            warnings.append(
+                f"creature.md: creature '{creature.name}' has no valid AC value."
+            )
 
     return errors, warnings
 
 
-def _section_below(text: str, heading: str) -> str:
-    """Return the text beneath ``## heading`` up to the next ## heading."""
-    pattern = re.compile(
-        rf"^##\s+{re.escape(heading)}.*?$(.+?)(?=^##\s|\Z)",
-        re.MULTILINE | re.DOTALL | re.IGNORECASE,
-    )
-    m = pattern.search(text)
-    return m.group(1) if m else ""
-
-
 def _check_campaign_book(folder: Path) -> tuple[list[str], list[str]]:
     """
-    Check the campaign .txt book for scene headers and creature name parity.
+    Check the campaign .txt book using runtime scene splitting and creature parity.
 
     Returns (errors, warnings).
     """
     txt = folder / f"{folder.name}.txt"
-    if not txt.exists():
+    if not txt.is_file():
         return [], []
 
     text = txt.read_text(encoding="utf-8")
@@ -185,29 +223,25 @@ def _check_campaign_book(folder: Path) -> tuple[list[str], list[str]]:
         errors.append(f"{folder.name}.txt is empty.")
         return errors, warnings
 
-    # Scene headers
-    scene_headers = _SCENE_HEADER_RE.findall(text)
-    if not scene_headers:
+    if not has_structured_scene_headings(text):
         warnings.append(
-            f"{folder.name}.txt: no '## Scene Title' headings found.\n"
-            "    The spoiler guard uses '## headings' as scene boundaries.\n"
-            "    Add at least one '## Scene Name' heading."
+            f"{folder.name}.txt: no structured scene/act headings found.\n"
+            "    The spoiler guard splits on '## SCENE N — Title' or "
+            "'### Act N — Title' headings."
         )
     else:
-        _print(_OK, f"{folder.name}.txt: {len(scene_headers)} scene heading(s) found.")
+        _titles, scenes = split_scenes(text)
+        _print(_OK, f"{folder.name}.txt: {len(scenes)} scene(s) parsed.")
 
-    # Creature name parity: names in creatures.md should appear in the book.
-    creatures_path = folder / "creatures.md"
-    if not creatures_path.exists():
-        creatures_path = folder / "creature.md"
-    if creatures_path.exists():
+    # Creature name parity using parsed creature names
+    creatures_path = folder / "creature.md"
+    if creatures_path.is_file():
         creature_text = creatures_path.read_text(encoding="utf-8")
-        creature_names = re.findall(r"^##\s+(.+)", creature_text, re.MULTILINE)
         book_lower = text.lower()
-        for name in creature_names:
-            if name.lower() not in book_lower:
+        for creature in parse_creatures(creature_text):
+            if creature.name.lower() not in book_lower:
                 warnings.append(
-                    f"Creature '{name}' is defined in creatures.md but "
+                    f"Creature '{creature.name}' is defined in creature.md but "
                     f"not mentioned in {folder.name}.txt."
                 )
 
@@ -246,6 +280,12 @@ def validate_campaign(folder: Path) -> bool:
     if not readme_errors:
         _print(_OK, "README.md looks good.")
 
+    # Optional npcs.md
+    npc_errors = _check_npcs(folder)
+    all_errors.extend(npc_errors)
+    if not npc_errors and (folder / "npcs.md").is_file():
+        _print(_OK, "npcs.md looks good.")
+
     # Character
     char_errors, char_warnings = _check_character(folder)
     all_errors.extend(char_errors)
@@ -258,7 +298,7 @@ def validate_campaign(folder: Path) -> bool:
     all_errors.extend(creature_errors)
     all_warnings.extend(creature_warnings)
     if not creature_errors and not creature_warnings:
-        _print(_OK, "creatures.md looks good.")
+        _print(_OK, "creature.md looks good.")
 
     # Campaign book
     book_errors, book_warnings = _check_campaign_book(folder)

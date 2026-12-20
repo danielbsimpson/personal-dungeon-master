@@ -484,6 +484,10 @@ async def build_system_prompt(
         f"## CREATURE REFERENCE\n\n{_format_creatures(campaign.creatures)}"
     )
 
+    # 5b. Optional NPC guidance reference (e.g. campaigns/<name>/npcs.md)
+    npc_notes = (getattr(campaign, "npc_notes", "") or "").strip()
+    npc_section = f"## NPC REFERENCE\n\n{npc_notes}" if npc_notes else ""
+
     # 6. Campaign book — use hierarchical index + RSE + BM25 fusion (Phases A–E)
     #    when available, with optional contextual compression (Phase F).
     #    Parameters are driven by the current NarrativeState (Phase G).
@@ -551,22 +555,24 @@ async def build_system_prompt(
     )
     memory_section = f"## MEMORY\n\n{memory_ctx}" if memory_ctx else ""
 
-    # Assemble — memory section is omitted when empty
+    # Assemble — optional sections are omitted when empty
     static_sections = [
         persona_section,
         rules_section,
         summary_section,
         char_section,
         creatures_section,
-        book_section,
     ]
+    if npc_section:
+        static_sections.append(npc_section)
+    static_sections.append(book_section)
     if memory_section:
         static_sections.append(memory_section)
 
     prompt = "\n\n---\n\n".join(static_sections)
 
-    # Token budget guard: truncate book text first, then compact creatures if
-    # still over budget — never drop critical character mechanics.
+    # Token budget guard: truncate book text first, then compact creatures,
+    # then trim NPC notes if still over budget — never drop critical character mechanics.
     sep = "\n\n---\n\n"
     budget_chars = token_budget * _CHARS_PER_TOKEN
     estimated_tokens = len(prompt) // _CHARS_PER_TOKEN
@@ -584,6 +590,8 @@ async def build_system_prompt(
             char_section,
             creatures_section,
         ]
+        if npc_section:
+            other_sections.append(npc_section)
         if memory_section:
             other_sections.append(memory_section)
         sep_chars = len(sep) * len(other_sections)
@@ -604,6 +612,26 @@ async def build_system_prompt(
             static_chars = sum(len(s) for s in other_sections) + sep_chars + len(book_header)
             allowed_book_chars = budget_chars - static_chars
 
+        if allowed_book_chars < 200 and npc_section:
+            npc_header = "## NPC REFERENCE (truncated)\n\n"
+            other_no_npc = [s for s in other_sections if s is not npc_section]
+            npc_sep_chars = len(sep) * max(0, len(other_no_npc))
+            allowed_npc_chars = max(
+                0,
+                budget_chars - sum(len(s) for s in other_no_npc) - npc_sep_chars - len(npc_header),
+            )
+            if allowed_npc_chars > 100:
+                npc_section = f"{npc_header}{npc_notes[:allowed_npc_chars].strip()}"
+            else:
+                npc_section = ""
+            static_chars = (
+                sum(len(s) for s in other_no_npc)
+                + (len(npc_section) if npc_section else 0)
+                + len(sep) * (len(other_no_npc) + (1 if npc_section else 0))
+                + len(book_header)
+            )
+            allowed_book_chars = budget_chars - static_chars
+
         allowed_book_chars = max(0, allowed_book_chars)
         sections = [
             persona_section,
@@ -612,6 +640,8 @@ async def build_system_prompt(
             char_section,
             creatures_section,
         ]
+        if npc_section:
+            sections.append(npc_section)
         if allowed_book_chars > 0 and book_text.strip():
             sections.append(f"{book_header}{book_text[-allowed_book_chars:].strip()}")
         if memory_section:

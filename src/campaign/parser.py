@@ -7,6 +7,8 @@ parse_character(markdown: str) -> Character
 parse_characters(markdown: str) -> list[Character]
 split_party(markdown: str) -> list[str]
 parse_creatures(markdown: str) -> list[Creature]
+split_scenes(raw_book: str) -> tuple[list[str], list[str]]
+has_structured_scene_headings(raw_book: str) -> bool
 parse_campaign(campaign: Campaign) -> ParsedCampaign
 """
 
@@ -190,6 +192,7 @@ class ParsedCampaign:
     scene_titles: list[str]  # e.g. ["Arrival in Millhaven", ...]
     raw_book: str
     name: str = ""
+    npc_notes: str = ""
     # Phase A/C: populated by enrich_campaign() after initial parse
     chunks: list["CampaignChunk"] = field(default_factory=list)
     index: "CampaignIndex | None" = None
@@ -425,16 +428,200 @@ def _parse_creature_stats_table(block: str) -> AbilityScores | None:
     return None
 
 
+_CREATURE_SUBSECTIONS: frozenset[str] = frozenset({
+    "stats",
+    "saving throws",
+    "damage immunities",
+    "condition immunities",
+    "senses",
+    "traits",
+    "actions",
+    "bonus actions",
+    "legendary actions",
+    "reactions",
+    "encounter notes",
+    "non-combat resolution",
+    "skills",
+    "resistances",
+    "languages",
+})
+
+_SIZE_WORDS = r"(Tiny|Small|Medium|Large|Huge|Gargantuan)"
+_PIPE_SIZE_TYPE_RE = re.compile(rf"^{_SIZE_WORDS}\s+(.+)$", re.IGNORECASE)
+_INLINE_ABILITY_SCORE_RE = re.compile(
+    r"\b(STR|DEX|CON|INT|WIS|CHA)\s+(\d+)", re.IGNORECASE
+)
+
+
+def _clean_creature_heading(raw_heading: str) -> tuple[str, str]:
+    """Extract ``(name, location)`` from a creature markdown heading.
+
+    Strips trailing italic annotations (e.g. ``*(MM licence required)*``) and
+    ``— Custom Stat Block`` suffixes while preserving ``Name (Location)``.
+    """
+    text = re.sub(r"\s*\*[^*]+\*\s*$", "", raw_heading).strip()
+    text = re.sub(r"\s*[—–-]+\s*Custom Stat Block\s*$", "", text, flags=re.IGNORECASE).strip()
+    m = re.match(r"^(.+?)(?:\s+\((.+?)\))?\s*$", text)
+    if not m:
+        return text or "Unknown", ""
+    return m.group(1).strip(), (m.group(2) or "").strip()
+
+
+def _parse_horizontal_stat_table(block: str) -> dict[str, str]:
+    """Parse a horizontal table like ``| AC | HP | Speed |`` into a kv dict."""
+    header_cells: list[str] | None = None
+    for line in block.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            header_cells = None
+            continue
+        if re.match(r"\|\s*[-:]+", s):
+            continue
+        parts = [_strip_bold(p.strip()) for p in s.strip("|").split("|")]
+        if header_cells is None:
+            lowers = {p.lower() for p in parts}
+            if len(parts) >= 2 and ({"ac", "hp"} <= lowers or {"ac", "hit points"} <= lowers or {"armor class", "hit points"} <= lowers):
+                header_cells = parts
+            continue
+        if len(parts) >= len(header_cells):
+            mapping: dict[str, str] = {}
+            for key, val in zip(header_cells, parts):
+                k = key.lower()
+                if k in ("ac", "armor class"):
+                    mapping["AC"] = val
+                elif k in ("hp", "hit points"):
+                    mapping["Hit Points"] = val
+                elif k == "speed":
+                    mapping["Speed"] = val
+                elif k in ("cr", "challenge"):
+                    mapping["Challenge"] = val
+            return mapping
+        header_cells = None
+    return {}
+
+
+def _parse_pipe_meta_line(block: str) -> dict[str, str]:
+    """Parse metadata lines like ``[D&D Beyond](...) | CR 1/2 | Medium Beast | Unaligned``."""
+    meta: dict[str, str] = {}
+    for line in block.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("|") or s.startswith(">"):
+            continue
+        if "|" not in s:
+            continue
+        parts = [p.strip() for p in s.split("|")]
+        if not any(re.match(r"^CR\s+", p, re.IGNORECASE) for p in parts):
+            continue
+        for part in parts:
+            cr_m = re.match(r"^CR\s+(.+)$", part, re.IGNORECASE)
+            if cr_m:
+                meta["Challenge"] = cr_m.group(1).strip()
+                continue
+            st_m = _PIPE_SIZE_TYPE_RE.match(part)
+            if st_m:
+                meta["Size"] = st_m.group(1).strip()
+                meta["Type"] = st_m.group(2).strip()
+        return meta
+    return meta
+
+
+def _parse_inline_ability_scores(block: str) -> AbilityScores | None:
+    """Parse ``**Ability Scores:** STR 3 (−4), DEX 13 (+1), ...``."""
+    m = re.search(r"^\*\*Ability Scores:\*\*\s*(.+)$", block, re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return None
+    line = m.group(1)
+    found = {abbr.upper(): int(val) for abbr, val in _INLINE_ABILITY_SCORE_RE.findall(line)}
+    if len(found) < 6:
+        return None
+    return AbilityScores(
+        strength=found["STR"],
+        dexterity=found["DEX"],
+        constitution=found["CON"],
+        intelligence=found["INT"],
+        wisdom=found["WIS"],
+        charisma=found["CHA"],
+    )
+
+
+def _parse_inline_csv_field(block: str, *labels: str) -> list[str]:
+    """Parse inline ``**Label:** a, b, c`` fields into a list of strings."""
+    for label in labels:
+        m = re.search(
+            rf"^\*\*{re.escape(label)}:\*\*\s*(.+)$",
+            block,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if m:
+            return [item.strip() for item in m.group(1).split(",") if item.strip()]
+    return []
+
+
+def _bold_section(block: str, heading_prefix: str) -> str:
+    """Extract bullet lines beneath ``**Heading...:**`` up to the next block."""
+    pattern = re.compile(
+        rf"^\*\*{re.escape(heading_prefix)}[^*]*:\*\*\s*$",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    m = pattern.search(block)
+    if not m:
+        return ""
+    rest = block[m.end() :]
+    end_m = re.search(
+        r"^(?:\*\*[^*]+:\*\*|>|---|#{1,3}\s)",
+        rest,
+        re.MULTILINE,
+    )
+    return rest[: end_m.start() if end_m else len(rest)].strip()
+
+
+def _parse_campaign_role_blockquote(block: str) -> str:
+    """Extract text from a ``> **Campaign Role:** ...`` blockquote."""
+    lines: list[str] = []
+    collecting = False
+    for line in block.splitlines():
+        if line.lstrip().startswith(">"):
+            content = line.lstrip()[1:].strip()
+            if not collecting:
+                m = re.match(r"^\*\*Campaign Role:\*\*\s*(.*)$", content, re.IGNORECASE)
+                if m:
+                    collecting = True
+                    if m.group(1).strip():
+                        lines.append(m.group(1).strip())
+            elif content:
+                lines.append(content)
+        elif collecting:
+            break
+    return " ".join(lines).strip()
+
+
+def _is_creature_stat_block(creature: Creature) -> bool:
+    """Return True if *creature* contains actual stat-block content."""
+    return (
+        creature.ac > 0
+        or creature.hit_points > 0
+        or bool(creature.actions)
+        or bool(creature.traits)
+        or creature.ability_scores is not None
+    )
+
+
+def _is_creature_subsection_heading(heading_text: str) -> bool:
+    low = heading_text.strip().lower()
+    return any(low == sub or low.startswith(sub + " ") or low.startswith(sub + ":") for sub in _CREATURE_SUBSECTIONS)
+
+
 def _parse_named_abilities(block: str) -> list[dict[str, str]]:
     """
     Parse bullet items of the form ``- **Name** — description`` or
     ``- **Name.** description`` into ``[{name, description}]``.
+    Preserves indented sub-bullets as part of the current ability.
     """
     items: list[dict[str, str]] = []
     current: dict[str, str] | None = None
 
     for line in block.splitlines():
-        m = re.match(r"^\s*[-*]\s+\*\*(.+?)\*\*[.\s]*(?:[—\-]\s*)?(.*)", line)
+        m = re.match(r"^[-*]\s+\*\*(.+?)\*\*[.\s]*(?:[—\-]\s*)?(.*)", line)
         if m:
             if current:
                 items.append(current)
@@ -442,8 +629,16 @@ def _parse_named_abilities(block: str) -> list[dict[str, str]]:
                 "name": m.group(1).strip().rstrip("."),
                 "description": m.group(2).strip(),
             }
+        elif current and re.match(r"^\s+[-*]\s+", line):
+            sub = re.sub(r"^\s+[-*]\s+", "", line).strip()
+            if sub:
+                current["description"] = (
+                    f"{current['description']} {sub}".strip()
+                    if current["description"]
+                    else sub
+                )
         elif current and line.strip() and not line.strip().startswith("-"):
-            current["description"] += " " + line.strip()
+            current["description"] = f"{current['description']} {line.strip()}".strip()
 
     if current:
         items.append(current)
@@ -453,48 +648,82 @@ def _parse_named_abilities(block: str) -> list[dict[str, str]]:
 def _flavor_text(block: str) -> str:
     """
     Extract the flavor text paragraphs that precede the first markdown table
-    (``|``) or sub-section (``###``) in a creature block.
+    (``|``), metadata/bold stat line, blockquote, or sub-section (``###``).
     """
-    # Skip the ## header line
     newline = block.find("\n")
-    rest = block[newline + 1:].strip() if newline != -1 else ""
-    boundary = re.search(r"^(\||#{3})", rest, re.MULTILINE)
+    rest = block[newline + 1 :].strip() if newline != -1 else ""
+    boundary = re.search(r"^(\||#{3}|\*\*|\[D&D Beyond|>)", rest, re.MULTILINE)
     return rest[: boundary.start()].strip() if boundary else rest.strip()
 
 
-def _parse_creature_block(block: str) -> Creature:
-    """Parse a single creature block (from its ``##`` header to end of block)."""
-    # Name and optional location from ``## Name (Location)``
-    header_m = re.match(r"^##\s+(.+?)(?:\s+\((.+?)\))?\s*$", block, re.MULTILINE)
+def _parse_creature_block(block: str, *, default_location: str = "") -> Creature:
+    """Parse a single creature block (``##`` or ``###`` heading)."""
+    header_m = re.match(r"^#{2,3}\s+(.+?)\s*$", block, re.MULTILINE)
     if header_m:
-        name = header_m.group(1).strip()
-        location = (header_m.group(2) or "").strip()
+        name, location = _clean_creature_heading(header_m.group(1))
     else:
         name, location = "Unknown", ""
+    if not location and default_location:
+        location = default_location
 
     flavor = _flavor_text(block)
 
-    # Main key-value table (Type, Size, AC, Hit Points, Speed, Challenge)
+    # Key-value metadata: vertical table + horizontal table + pipe meta line.
+    # Horizontal tables (e.g. | AC | HP | Speed |) override _parse_kv_table,
+    # which would otherwise misread the header row as {"AC": "HP"}.
     kv = _parse_kv_table(block)
+    horiz = _parse_horizontal_stat_table(block)
+    kv.update(horiz)
+    pipe_meta = _parse_pipe_meta_line(block)
+    for k, v in pipe_meta.items():
+        if k not in kv or not kv[k]:
+            kv[k] = v
 
-    # Ability scores — look in ### Stats first, then full block
+    # Ability scores — ### Stats table, full-block table, or inline line
     stats_section = _section(block, "Stats", 3)
     ability_scores = (
         _parse_creature_stats_table(stats_section)
         if stats_section
         else _parse_creature_stats_table(block)
     )
+    if ability_scores is None:
+        ability_scores = _parse_inline_ability_scores(block)
 
-    # Optional subsections
-    saving_throws = _parse_bullet_list(_section(block, "Saving Throws", 3))
-    damage_immunities = _parse_bullet_list(_section(block, "Damage Immunities", 3))
-    condition_immunities = _parse_bullet_list(_section(block, "Condition Immunities", 3))
-    senses = _parse_bullet_list(_section(block, "Senses", 3))
-    traits = _parse_named_abilities(_section(block, "Traits", 3))
-    actions = _parse_named_abilities(_section(block, "Actions", 3))
+    # Subsections (### heading style OR inline **Label:** style)
+    saving_throws = (
+        _parse_bullet_list(_section(block, "Saving Throws", 3))
+        or _parse_inline_csv_field(block, "Saves", "Saving Throws")
+    )
+    damage_immunities = (
+        _parse_bullet_list(_section(block, "Damage Immunities", 3))
+        or _parse_inline_csv_field(block, "Damage Immunities")
+    )
+    condition_immunities = (
+        _parse_bullet_list(_section(block, "Condition Immunities", 3))
+        or _parse_inline_csv_field(block, "Condition Immunities")
+    )
+    senses = (
+        _parse_bullet_list(_section(block, "Senses", 3))
+        or _parse_inline_csv_field(block, "Senses")
+    )
+
+    traits_block = _section(block, "Traits", 3) or _bold_section(block, "Traits")
+    traits = _parse_named_abilities(traits_block)
+
+    actions_block = _section(block, "Actions", 3) or _bold_section(block, "Actions")
+    actions = _parse_named_abilities(actions_block)
+    for extra_heading in ("Bonus Actions", "Legendary Actions", "Reactions"):
+        extra_block = (
+            _section(block, extra_heading, 3)
+            or _bold_section(block, extra_heading)
+        )
+        if extra_block:
+            actions.extend(_parse_named_abilities(extra_block))
+
     encounter_notes = (
         _section(block, "Encounter Notes", 3)
         or _section(block, "Non-Combat Resolution", 3)
+        or _parse_campaign_role_blockquote(block)
     )
 
     hp_raw = kv.get("Hit Points", "")
@@ -523,50 +752,122 @@ def _parse_creature_block(block: str) -> Creature:
 
 
 def parse_creatures(markdown: str) -> list[Creature]:
-    """Parse a ``creature.md`` file into a list of :class:`Creature` models."""
-    # Each creature starts at a level-2 heading (##)
+    """Parse a ``creature.md`` file into a list of :class:`Creature` models.
+
+    Supports both flat ``## Creature Name`` layouts (e.g. ``example-campaign``)
+    and encounter-grouped ``## Section`` -> ``### Creature Name`` layouts
+    (e.g. ``Anansi the Spider``), skipping non-stat-block sections such as
+    ``## Quick Reference``.
+    """
     boundaries = [
         m.start()
         for m in re.finditer(r"^##\s+\S", markdown, re.MULTILINE)
     ]
     if not boundaries:
         return []
-    blocks = [
+    sections = [
         markdown[start : (boundaries[i + 1] if i + 1 < len(boundaries) else len(markdown))].strip()
         for i, start in enumerate(boundaries)
     ]
-    return [_parse_creature_block(b) for b in blocks]
+
+    creatures: list[Creature] = []
+    for section in sections:
+        h2_m = re.match(r"^##\s+(.+?)\s*$", section, re.MULTILINE)
+        section_title = h2_m.group(1).strip() if h2_m else ""
+
+        # Check for ### child headings that look like distinct creatures
+        h3_matches = [
+            m
+            for m in re.finditer(r"^###\s+(.+?)\s*$", section, re.MULTILINE)
+            if not _is_creature_subsection_heading(m.group(1))
+        ]
+        child_creatures: list[Creature] = []
+        if h3_matches:
+            # Find all ### boundaries (including subsection headings) so each
+            # child stops at the next non-subsection ### heading or section end.
+            for idx, m in enumerate(h3_matches):
+                start = m.start()
+                end = h3_matches[idx + 1].start() if idx + 1 < len(h3_matches) else len(section)
+                child_block = section[start:end].strip()
+                parsed_child = _parse_creature_block(
+                    child_block, default_location=section_title
+                )
+                if _is_creature_stat_block(parsed_child):
+                    child_creatures.append(parsed_child)
+
+        if child_creatures:
+            creatures.extend(child_creatures)
+        else:
+            parsed_top = _parse_creature_block(section)
+            if _is_creature_stat_block(parsed_top):
+                creatures.append(parsed_top)
+
+    return creatures
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Scene splitting
 # ─────────────────────────────────────────────────────────────────────────────
 
+_SCENE_MARKER_RE = re.compile(
+    r"^(#{2,3}\s+SCENE\s+\d+\s*(?:[—\-–:]\s*(.+?))?\s*)$",
+    re.MULTILINE | re.IGNORECASE,
+)
 
-def _split_scenes(raw_book: str) -> tuple[list[str], list[str]]:
+_ACT_MARKER_RE = re.compile(
+    r"^(#{2,3}\s+((?:ACT|CHAPTER|PART)\s+\d+(?:\s*[—\-–:]\s*.+?)?)\s*)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _find_scene_matches(raw_book: str) -> tuple[list[re.Match[str]], bool]:
+    """Return ``(matches, is_scene_marker)`` for structured book headings."""
+    scene_matches = list(_SCENE_MARKER_RE.finditer(raw_book))
+    if scene_matches:
+        return scene_matches, True
+    act_matches = list(_ACT_MARKER_RE.finditer(raw_book))
+    if act_matches:
+        return act_matches, False
+    return [], False
+
+
+def has_structured_scene_headings(raw_book: str) -> bool:
+    """Return True if *raw_book* has structured ``SCENE`` or ``ACT/CHAPTER/PART`` headings."""
+    matches, _ = _find_scene_matches(raw_book)
+    return bool(matches)
+
+
+def split_scenes(raw_book: str) -> tuple[list[str], list[str]]:
     """
     Split the campaign book text into ``(scene_titles, scene_texts)``.
 
-    Scene boundaries are detected by lines matching ``## SCENE N — Title``.
-    If no ``SCENE`` markers are found, the entire book is returned as a single scene.
+    Checks ``## / ### SCENE N — Title`` markers first, then falls back to
+    ``## / ### Act N — Title`` (or ``Chapter`` / ``Part``) markers.  If no
+    structured markers are found, the entire book is returned as a single scene.
     """
-    pattern = re.compile(
-        r"^(##\s+SCENE\s+\d+\s*[—\-]\s*(.+?)\s*)$",
-        re.MULTILINE,
-    )
-    matches = list(pattern.finditer(raw_book))
+    matches, is_scene_marker = _find_scene_matches(raw_book)
     if not matches:
         return ["Scene 1"], [raw_book]
 
     titles: list[str] = []
     scenes: list[str] = []
     for i, m in enumerate(matches):
-        titles.append(m.group(2).strip())
+        if is_scene_marker:
+            raw_title = (m.group(2) or "").strip()
+            if not raw_title:
+                raw_title = re.sub(r"^#{2,3}\s+", "", m.group(1)).strip()
+            titles.append(raw_title)
+        else:
+            titles.append(m.group(2).strip())
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(raw_book)
         scenes.append(raw_book[start:end].strip())
 
     return titles, scenes
+
+
+# Backward-compatible private alias
+_split_scenes = split_scenes
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -581,7 +882,10 @@ def parse_campaign(campaign: "Campaign") -> ParsedCampaign:  # noqa: F821
     characters = parse_characters(campaign.character_path.read_text(encoding="utf-8"))
     creatures = parse_creatures(campaign.creature_path.read_text(encoding="utf-8"))
     raw_book = campaign.book_path.read_text(encoding="utf-8")
-    scene_titles, scenes = _split_scenes(raw_book)
+    scene_titles, scenes = split_scenes(raw_book)
+    npc_notes = ""
+    if getattr(campaign, "npcs_path", None) is not None and campaign.npcs_path.is_file():
+        npc_notes = campaign.npcs_path.read_text(encoding="utf-8")
 
     return ParsedCampaign(
         summary=summary,
@@ -591,4 +895,5 @@ def parse_campaign(campaign: "Campaign") -> ParsedCampaign:  # noqa: F821
         scene_titles=scene_titles,
         raw_book=raw_book,
         name=campaign.name,
+        npc_notes=npc_notes,
     )

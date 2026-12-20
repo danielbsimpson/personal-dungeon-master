@@ -541,7 +541,14 @@ class DungeonMaster:
             return
 
         next_title = self._campaign.scene_titles[next_section].lower()
-        if next_title and next_title in dm_response.lower():
+        dm_lower = dm_response.lower()
+        candidates = [next_title]
+        for sep in ("—", "–", " - "):
+            if sep in next_title:
+                subtitle = next_title.split(sep, 1)[1].strip()
+                if len(subtitle) >= 4:
+                    candidates.append(subtitle)
+        if next_title and any(c in dm_lower for c in candidates):
             log.info(
                 "Progress advancing to scene %d ('%s')",
                 next_section,

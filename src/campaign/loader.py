@@ -34,6 +34,7 @@ class Campaign:
     character_path: Path
     creature_path: Path
     book_path: Path
+    npcs_path: Path | None = None
 
 
 def _find_book_file(folder: Path) -> Path | None:
@@ -85,6 +86,7 @@ def load_campaigns(campaigns_dir: Path | None = None) -> list[Campaign]:
             )
             continue
 
+        npcs_candidate = entry / "npcs.md"
         campaigns.append(
             Campaign(
                 name=entry.name,
@@ -93,6 +95,7 @@ def load_campaigns(campaigns_dir: Path | None = None) -> list[Campaign]:
                 character_path=entry / "character.md",
                 creature_path=entry / "creature.md",
                 book_path=book,  # type: ignore[arg-type]  # never None here
+                npcs_path=npcs_candidate if npcs_candidate.is_file() else None,
             )
         )
 
