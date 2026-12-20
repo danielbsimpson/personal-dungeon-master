@@ -142,7 +142,7 @@ class TestMemoryManagerRecordTurn:
         self, tmp_path: Path
     ) -> None:
         """record_turn must append both messages to the session window and
-        call GraphitiStore.add_episode exactly once."""
+        ingest both player action and DM narration into Graphiti."""
         manager, mock_graph = _make_manager(tmp_path)
 
         await manager.record_turn("player said this", "dm replied this", turn=1)
@@ -154,10 +154,12 @@ class TestMemoryManagerRecordTurn:
         mock_graph.add_episode.assert_called_once()
         call_kwargs = mock_graph.add_episode.call_args
         assert call_kwargs.kwargs["name"] == "turn_1"
-        assert call_kwargs.kwargs["content"] == "dm replied this"
+        content = call_kwargs.kwargs["content"]
+        assert "Player: player said this" in content
+        assert "DM: dm replied this" in content
 
     async def test_record_turn_attributes_speaker(self, tmp_path: Path) -> None:
-        """A speaker prefixes the persisted player message and the episode source."""
+        """A speaker prefixes the persisted player message, episode body, and source."""
         manager, mock_graph = _make_manager(tmp_path)
 
         await manager.record_turn("I cast fireball", "It explodes.", turn=2, speaker="Mira")
@@ -165,7 +167,10 @@ class TestMemoryManagerRecordTurn:
         msgs = manager._session.messages()  # type: ignore[union-attr]
         assert {"role": "user", "content": "[Mira] I cast fireball"} in msgs
         source = mock_graph.add_episode.call_args.kwargs["source_description"]
+        content = mock_graph.add_episode.call_args.kwargs["content"]
         assert "Mira" in source
+        assert "Player (Mira): I cast fireball" in content
+        assert "DM: It explodes." in content
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -237,6 +242,67 @@ class TestMemoryManagerResetSession:
 
         assert not chunks_cache.exists()
         assert not index_cache.exists()
+
+    async def test_advance_progress_preserves_session_and_turn_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        manager, _ = _make_manager(tmp_path)
+        manager._session_number = 3
+        await manager.record_turn("I open the door", "It creaks.", turn=7)
+        manager.advance_progress(2)
+
+        progress_file = tmp_path / "test_campaign" / "progress.json"
+        data = json.loads(progress_file.read_text(encoding="utf-8"))
+        assert data == {"section": 2, "session_number": 3, "turn": 7}
+
+    async def test_turn_count_persists_across_reload_and_full_reset_clears_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        manager, mock_graph = _make_manager(tmp_path)
+        mock_graph.close = AsyncMock()
+        mock_graph.setup = AsyncMock()
+        manager._session_number = 2
+        manager.advance_progress(1)
+        await manager.record_turn("I swear an oath", "The elder nods.", turn=5)
+        await manager.flush_pending()
+
+        progress_file = tmp_path / "test_campaign" / "progress.json"
+        assert progress_file.exists()
+
+        # Reload in a fresh MemoryManager
+        from src.dm.memory.manager import MemoryManager
+
+        mock_graph2 = AsyncMock()
+        mock_graph2.setup = AsyncMock()
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph2),
+        ):
+            reloaded = MemoryManager(memory_dir=tmp_path)
+            await reloaded.load("test_campaign")
+
+        assert reloaded.campaign_progress == 1
+        assert reloaded._session_number == 2
+        assert reloaded.turn_count == 5
+
+        # Full reset wipes session, progress, session_number, turn_count, progress.json
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph2),
+        ):
+            await reloaded.full_reset()
+
+        assert reloaded.campaign_progress == 0
+        assert reloaded._session_number == 0
+        assert reloaded.turn_count == 0
+        assert reloaded.session_messages() == []
+        assert not progress_file.exists()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

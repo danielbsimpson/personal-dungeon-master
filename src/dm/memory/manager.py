@@ -69,7 +69,10 @@ class MemoryManager:
         self._memo_path: Optional[Path] = None
         # Accumulated episode texts for RAPTOR / MemoRAG (current session)
         self._episode_texts: list[str] = []
+        self._prior_raptor_episodes: list[str] = []
+        self._raptor_includes_current_buffer: bool = False
         self._session_number: int = 0
+        self._turn_count: int = 0
         # Background ingestion / RAPTOR task chain (FIFO)
         self._bg_task: Optional[asyncio.Task[None]] = None
         # Degraded-memory health tracking
@@ -188,12 +191,13 @@ class MemoryManager:
         self._character_state = CharacterStateStore(campaign_path)
         self._character_state.load()
 
-        # Progress pointer + session number
+        # Progress pointer + session number + turn counter
         progress_path = campaign_path / "progress.json"
         if progress_path.exists():
             data = json.loads(progress_path.read_text(encoding="utf-8"))
             self._progress = int(data.get("section", 0))
             self._session_number = int(data.get("session_number", 0))
+            self._turn_count = int(data.get("turn", 0))
 
         # Phase H — load persisted RAPTOR tree
         self._raptor_path = campaign_path / "raptor_tree.json"
@@ -202,6 +206,10 @@ class MemoryManager:
                 self.raptor_tree = RaptorTree.load(self._raptor_path)
             except Exception as exc:  # noqa: BLE001
                 log.warning("RAPTOR: failed to load tree (%s); starting fresh.", exc)
+        self._prior_raptor_episodes = (
+            self.raptor_tree.leaf_texts() if self.raptor_tree is not None else []
+        )
+        self._raptor_includes_current_buffer = False
 
         # Phase I — load or create MemoRAG store
         self._memo_path = campaign_path / "memo_rag.json"
@@ -225,6 +233,23 @@ class MemoryManager:
     # Turn recording
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _format_turn_episode(
+        player_input: str,
+        dm_response: str,
+        speaker: str | None = None,
+    ) -> str:
+        """Combine attributed player action and DM narration into one episode body."""
+        player_clean = player_input.strip()
+        dm_clean = dm_response.strip()
+        if player_clean and player_clean != "(campaign start)":
+            label = f"Player ({speaker})" if speaker else "Player"
+            parts = [f"{label}: {player_clean}"]
+            if dm_clean:
+                parts.append(f"DM: {dm_clean}")
+            return "\n\n".join(parts)
+        return dm_clean
+
     async def record_turn(
         self,
         player_input: str,
@@ -235,8 +260,9 @@ class MemoryManager:
         """
         Persist a completed conversation turn.
 
-        Appends both messages to the session window and ingests the DM
-        response as a Graphiti episode for long-term graph extraction.
+        Appends both messages to the session window and ingests the attributed
+        player action together with the DM response into Graphiti, RAPTOR, and
+        MemoRAG episode buffers.
 
         Parameters
         ----------
@@ -249,19 +275,25 @@ class MemoryManager:
         speaker:
             Optional name of the party member who acted this turn.  When
             supplied, the persisted player message is attributed as
-            ``[speaker] ...`` and the episode source records the speaker.
+            ``[speaker] ...`` and the episode body/source record the speaker.
         """
         assert self._session is not None, "Call load() before record_turn()"
         assert self._graph is not None, "Call load() before record_turn()"
 
         stored_input = f"[{speaker}] {player_input}" if speaker else player_input
         source_description = (
-            f"DM narration (player: {speaker})" if speaker else "DM narration"
+            f"Gameplay turn (player: {speaker})" if speaker else "Gameplay turn"
         )
+        episode_text = self._format_turn_episode(player_input, dm_response, speaker)
 
         self._session.append("user", stored_input)
         self._session.append("assistant", dm_response)
-        self._episode_texts.append(dm_response)  # Phase H/I accumulation
+        if episode_text:
+            self._episode_texts.append(episode_text)  # Phase H/I accumulation
+
+        if turn > self._turn_count:
+            self._turn_count = turn
+        self._save_progress_metadata()
 
         graph = self._graph
         campaign_name = self._campaign_name
@@ -269,7 +301,7 @@ class MemoryManager:
             lambda: self._ingest_episode(
                 graph=graph,
                 turn=turn,
-                dm_response=dm_response,
+                dm_response=episode_text or dm_response,
                 source_description=source_description,
                 campaign_name=campaign_name,
             )
@@ -429,6 +461,24 @@ class MemoryManager:
     # Progress pointer
     # ------------------------------------------------------------------
 
+    def _save_progress_metadata(self) -> None:
+        """Persist scene progress, session number, and turn counter to ``progress.json``."""
+        if not self._campaign_name:
+            return
+        progress_path = self._memory_dir / self._campaign_name / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(
+            json.dumps(
+                {
+                    "section": self._progress,
+                    "session_number": self._session_number,
+                    "turn": self._turn_count,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
     def advance_progress(self, to_section: int) -> None:
         """
         Advance the spoiler-guard progress pointer to *to_section*.
@@ -444,20 +494,17 @@ class MemoryManager:
         if to_section <= self._progress:
             return
         self._progress = to_section
-        if self._campaign_name:
-            progress_path = (
-                self._memory_dir / self._campaign_name / "progress.json"
-            )
-            progress_path.parent.mkdir(parents=True, exist_ok=True)
-            progress_path.write_text(
-                json.dumps({"section": self._progress}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+        self._save_progress_metadata()
 
     @property
     def campaign_progress(self) -> int:
         """Current scene/section index (0 = before the adventure begins)."""
         return self._progress
+
+    @property
+    def turn_count(self) -> int:
+        """Highest persisted turn number for this campaign."""
+        return self._turn_count
 
     @property
     def character_state(self) -> Optional[CharacterStateStore]:
@@ -483,13 +530,22 @@ class MemoryManager:
             log.warning("RAPTOR: embedder not ready; skipping rebuild.")
             return
 
-        log.info("RAPTOR: rebuilding tree from %d episodes.", len(self._episode_texts))
+        if (
+            not self._prior_raptor_episodes
+            and self.raptor_tree is not None
+            and not self._raptor_includes_current_buffer
+        ):
+            self._prior_raptor_episodes = self.raptor_tree.leaf_texts()
+
+        all_episodes = self._prior_raptor_episodes + self._episode_texts
+        log.info("RAPTOR: rebuilding tree from %d episodes.", len(all_episodes))
         self.raptor_tree = await RaptorTree.build(
-            episodes=self._episode_texts,
+            episodes=all_episodes,
             embed_fn=self.embed,
             summarise_fn=llm_fn,
             max_clusters=self._settings.raptor_max_clusters,
         )
+        self._raptor_includes_current_buffer = True
         if self._raptor_path is not None:
             self.raptor_tree.save(self._raptor_path)
         log.info("RAPTOR: rebuild complete (%d nodes).", len(self.raptor_tree.nodes))
@@ -526,7 +582,9 @@ class MemoryManager:
         """Generate MemoRAG clues and rebuild the RAPTOR tree at session end.
 
         Always awaits any in-flight background ingestion first so clean
-        shutdown never drops pending graph updates.
+        shutdown never drops pending graph updates.  Clears the processed
+        episode buffer after completion so repeated calls without new turns
+        are idempotent.
         """
         await self.flush_pending()
 
@@ -535,7 +593,7 @@ class MemoryManager:
 
         self._session_number += 1
 
-        # Generate and persist MemoRAG clues
+        # Generate and persist MemoRAG clues from newly completed turns only
         if self._settings.memorag_enabled and self.memo_store is not None:
             await self.memo_store.add_clues(
                 self._episode_texts,
@@ -547,19 +605,17 @@ class MemoryManager:
             if self._memo_path is not None:
                 self.memo_store.save(self._memo_path)
 
-        # Rebuild RAPTOR tree
+        # Rebuild RAPTOR tree (retaining prior session leaves)
         await self.rebuild_raptor(llm_fn)
 
-        # Persist the updated session number alongside the progress pointer
-        if self._campaign_name:
-            progress_path = self._memory_dir / self._campaign_name / "progress.json"
-            existing: dict = {}
-            if progress_path.exists():
-                existing = json.loads(progress_path.read_text(encoding="utf-8"))
-            existing["session_number"] = self._session_number
-            progress_path.write_text(
-                json.dumps(existing, ensure_ascii=False), encoding="utf-8"
-            )
+        # Fold processed episodes into prior history and clear buffer so
+        # subsequent end_of_session() calls without new turns are no-ops.
+        self._prior_raptor_episodes.extend(self._episode_texts)
+        self._episode_texts.clear()
+        self._raptor_includes_current_buffer = False
+
+        # Persist updated metadata (section, session_number, turn)
+        self._save_progress_metadata()
 
     # ------------------------------------------------------------------
     # Resets
@@ -591,6 +647,11 @@ class MemoryManager:
         await self.flush_pending()
         self.reset_session()
         self._episode_texts = []
+        self._prior_raptor_episodes = []
+        self._raptor_includes_current_buffer = False
+        self._progress = 0
+        self._session_number = 0
+        self._turn_count = 0
         self._health_issues.clear()
         self._unseen_warnings.clear()
 
@@ -603,7 +664,7 @@ class MemoryManager:
             gc.collect()  # encourage GC to release Kuzu file handles
             shutil.rmtree(db_path)
 
-        # Clear RAPTOR, MemoRAG, and campaign chunk/index caches
+        # Clear RAPTOR, MemoRAG, progress metadata, and campaign chunk/index caches
         self.raptor_tree = None
         self.memo_store = MemoRAGStore()
         if self._raptor_path is not None and self._raptor_path.exists():
@@ -611,6 +672,9 @@ class MemoryManager:
         if self._memo_path is not None and self._memo_path.exists():
             self._memo_path.unlink()
         campaign_dir = self._memory_dir / self._campaign_name
+        progress_path = campaign_dir / "progress.json"
+        if progress_path.exists():
+            progress_path.unlink()
         for cache_name in ("campaign_chunks.pkl", "campaign_index.pkl"):
             cache_file = campaign_dir / cache_name
             if cache_file.exists():

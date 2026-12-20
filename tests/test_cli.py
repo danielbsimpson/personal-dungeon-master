@@ -407,3 +407,68 @@ class TestStreamingTwoPhaseCLI:
 
         assert interrupted is True
         assert "interrupted" in buf.getvalue().lower()
+
+
+class TestSessionResumeCLI:
+    async def test_run_session_shows_previously_on_title_when_resuming(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        dm = MagicMock()
+        dm.has_saved_session = True
+        dm.personality.name = "The Sage"
+        dm.campaign.characters = [_char("Aldric")]
+        dm.active_character_index = 0
+        dm.last_roll_results = []
+        dm.rules = MagicMock()
+        dm.start_campaign = AsyncMock(return_value="**Previously on…**\n\nYou met Bram.")
+        dm.end_session = AsyncMock()
+        dm.full_reset = AsyncMock()
+
+        mem = MagicMock()
+        mem.consume_health_warnings.return_value = []
+
+        monkeypatch.setattr(cli.Prompt, "ask", lambda *_a, **_kw: "/quit")
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            await cli.run_session(dm, mem)
+        finally:
+            cli.console = orig
+
+        out = buf.getvalue()
+        assert "Welcome back" in out
+        assert "Previously on" in out
+        assert "You met Bram." in out
+
+    async def test_fullreset_command_invokes_dm_full_reset(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        dm = MagicMock()
+        dm.has_saved_session = False
+        dm.personality.name = "The Sage"
+        dm.campaign.characters = [_char("Aldric")]
+        dm.active_character_index = 0
+        dm.last_roll_results = []
+        dm.rules = MagicMock()
+        dm.start_campaign = AsyncMock(return_value="Opening scene.")
+        dm.end_session = AsyncMock()
+        dm.full_reset = AsyncMock()
+
+        mem = MagicMock()
+        mem.consume_health_warnings.return_value = []
+        mem.full_reset = AsyncMock()
+
+        inputs = iter(["/fullreset", "/quit"])
+        monkeypatch.setattr(cli.Prompt, "ask", lambda *_a, **_kw: next(inputs))
+        monkeypatch.setattr(cli, "_confirm", lambda *_a, **_kw: True)
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            await cli.run_session(dm, mem)
+        finally:
+            cli.console = orig
+
+        dm.full_reset.assert_awaited_once()
+        mem.full_reset.assert_not_awaited()

@@ -20,6 +20,7 @@ Special commands
 
 from __future__ import annotations
 
+import inspect
 import re
 import sys
 import threading
@@ -113,13 +114,13 @@ def print_campaign_header(campaign: ParsedCampaign) -> None:
 # ---------------------------------------------------------------------------
 
 
-def print_dm_response(text: str) -> None:
+def print_dm_response(text: str, *, title: str = "Dungeon Master") -> None:
     """Render the DM's narration as a rich Markdown panel."""
     console.print()
     console.print(
         Panel(
             Markdown(text),
-            title="[bold green]Dungeon Master[/bold green]",
+            title=f"[bold green]{title}[/bold green]",
             border_style="green",
             padding=(1, 2),
         )
@@ -916,18 +917,26 @@ async def run_session(
     rules = rules or dm.rules
     characters = dm.campaign.characters
 
-    # Opening narration — show active personality in the banner
+    # Opening narration or session-resume recap — show active personality in banner
+    resuming = getattr(dm, "has_saved_session", False) is True
+    banner_label = "Welcome back… " if resuming else "The adventure begins… "
+    status_label = (
+        "[green]Recapping where you left off…[/green]"
+        if resuming
+        else "[green]The DM is setting the scene…[/green]"
+    )
+    panel_title = "Previously on…" if resuming else "Dungeon Master"
     console.print()
     console.print(
         Rule(
-            f"[dim]The adventure begins… [/dim][dim italic]DM: {dm.personality.name}[/dim italic]",
+            f"[dim]{banner_label}[/dim][dim italic]DM: {dm.personality.name}[/dim italic]",
             style="dim green",
         )
     )
-    with console.status("[green]The DM is setting the scene…[/green]", spinner="dots"):
+    with console.status(status_label, spinner="dots"):
         opening = await dm.start_campaign()
     print_roll_results(dm.last_roll_results)
-    print_dm_response(opening)
+    print_dm_response(opening, title=panel_title)
     _print_memory_warnings(memory)
     try:
         while True:
@@ -1037,11 +1046,15 @@ async def run_session(
 
             if lower == "/fullreset":
                 if _confirm(
-                    "Wipe BOTH the session window and the knowledge graph? "
-                    "This restarts the campaign from scratch."
+                    "Wipe session history, knowledge graph, summaries, scene progress, "
+                    "and live character state? This restarts the campaign from Scene 1."
                 ):
                     with console.status("[red]Resetting…[/red]", spinner="dots"):
-                        await memory.full_reset()
+                        reset_fn = getattr(dm, "full_reset", None)
+                        if callable(reset_fn) and inspect.iscoroutinefunction(reset_fn):
+                            await reset_fn()
+                        else:
+                            await memory.full_reset()
                     console.print("[red]Full reset complete.[/red]")
                 continue
 

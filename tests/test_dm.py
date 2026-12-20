@@ -1188,3 +1188,101 @@ class TestStreamingTwoPhase:
         assert recorded == "Start "
         assert "[ROLL:" not in recorded
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestSessionResumeAndReset (Ticket #9)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestSessionResumeAndReset:
+    def _make_dm(
+        self,
+        *,
+        session_msgs: list[dict] | None = None,
+        turn_count: int = 0,
+        llm_reply: str = "Previously on your adventure, you met Bram at the Silver Sorn.",
+    ) -> DungeonMaster:
+        llm = MagicMock()
+        llm.complete = MagicMock(return_value=llm_reply)
+        llm.context_window = 4096
+        memory = _make_memory(progress=0)
+        memory.session_messages = MagicMock(return_value=list(session_msgs or []))
+        memory.turn_count = turn_count
+        memory.memo_store = None
+        memory.full_reset = AsyncMock()
+        return DungeonMaster(llm, _make_campaign(), _make_rules(), memory)
+
+    async def test_fresh_campaign_delivers_opening_and_records_turn(self):
+        dm = self._make_dm(session_msgs=[], llm_reply="Welcome to Millhaven!")
+        assert dm.has_saved_session is False
+        out = await dm.start_campaign()
+        assert out == "Welcome to Millhaven!"
+        assert dm.is_resumed is False
+        dm._memory.record_turn.assert_called_once()
+        assert dm._turn == 1
+
+    async def test_saved_session_resumes_with_recap_without_recording_turn(self):
+        history = [
+            {"role": "user", "content": "I talk to Bram Kettler."},
+            {"role": "assistant", "content": "Bram offers 50 gold for Mira's journals."},
+        ]
+        dm = self._make_dm(
+            session_msgs=history,
+            turn_count=4,
+            llm_reply="You spoke with Bram Kettler about the flooded mill vault.",
+        )
+        assert dm.has_saved_session is True
+        assert dm._turn == 4
+
+        recap = await dm.start_campaign()
+        assert dm.is_resumed is True
+        assert recap.lower().lstrip("*# ").startswith("previously on")
+        assert "Bram Kettler" in recap
+        dm._memory.record_turn.assert_not_called()
+        assert dm._turn == 4
+        # Ensure we didn't send the Scene 1 opening instruction
+        prompt_msgs = dm._llm.complete.call_args[0][0]
+        assert "begin the adventure" not in prompt_msgs[-1]["content"].lower()
+
+    async def test_resume_falls_back_deterministically_on_llm_error(self):
+        history = [
+            {"role": "user", "content": "I inspect the silk door."},
+            {"role": "assistant", "content": "A spider silk thread gleams faintly."},
+        ]
+        dm = self._make_dm(session_msgs=history, turn_count=2)
+        dm._llm.complete = MagicMock(side_effect=RuntimeError("LLM offline"))
+
+        recap = await dm.start_campaign()
+        assert dm.is_resumed is True
+        assert "Previously on" in recap
+        assert "silk door" in recap
+        dm._memory.record_turn.assert_not_called()
+
+    async def test_turn_number_continues_from_persisted_turn_count(self):
+        dm = self._make_dm(
+            session_msgs=[{"role": "assistant", "content": "Earlier."}],
+            turn_count=6,
+            llm_reply="You push open the heavy door.",
+        )
+        await dm.respond("I open the door.")
+        assert dm._turn == 7
+        dm._memory.record_turn.assert_called_once_with(
+            "I open the door.", "You push open the heavy door.", 7, None
+        )
+
+    async def test_full_reset_resets_dm_state_and_character_overlay(self):
+        dm = self._make_dm(
+            session_msgs=[{"role": "user", "content": "Hi"}],
+            turn_count=5,
+        )
+        dm._state = NarrativeState.COMBAT
+        dm._resumed = True
+        dm.update_hp("-5")
+        await dm.full_reset()
+
+        dm._memory.full_reset.assert_awaited_once()
+        assert dm._turn == 0
+        assert dm.narrative_state == NarrativeState.EXPLORATION
+        assert dm.is_resumed is False
+        assert dm.last_roll_results == []
+

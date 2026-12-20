@@ -185,7 +185,7 @@ function sendWs(payload) {
 function handleServerMsg(msg) {
   switch (msg.type) {
     case 'opening':
-      appendDmMessage(msg.content, false);
+      appendDmMessage(msg.content, Boolean(msg.resumed), msg.resumed ? 'Previously on…' : 'Dungeon Master');
       break;
 
     case 'token':
@@ -299,9 +299,9 @@ function finishStreaming() {
 /* ═══════════════════════════════════════════════════════════════
    CHAT RENDERING
 ═══════════════════════════════════════════════════════════════ */
-function appendDmMessage(text, opening = false) {
+function appendDmMessage(text, opening = false, label = 'Dungeon Master') {
   const wrap = document.createElement('div');
-  if (opening) wrap.innerHTML = '<div class="msg-label">Dungeon Master</div>';
+  if (opening) wrap.innerHTML = `<div class="msg-label">${label}</div>`;
   const bubble = document.createElement('div');
   bubble.className = 'msg-dm';
   bubble.innerHTML = renderMarkdown(text);

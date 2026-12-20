@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 _CLUE_PROMPT = """\
 You are a record-keeper for a tabletop RPG campaign.
 
-Recent DM narrations:
+Recent gameplay turns (player actions and DM narrations):
 {episodes}
 
 Extract {n} concise memory clues — short, specific facts about events, \

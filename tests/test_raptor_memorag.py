@@ -384,13 +384,17 @@ class TestMemoryManagerRaptor:
     async def test_record_turn_accumulates_episode_texts(
         self, tmp_path: Path
     ) -> None:
-        """Each record_turn call appends the DM response to _episode_texts."""
+        """Each record_turn call appends attributed player input and DM response."""
         manager, _ = _make_manager(tmp_path)
 
         await manager.record_turn("player input", "dm response one", turn=1)
-        await manager.record_turn("player input 2", "dm response two", turn=2)
+        await manager.record_turn("player input 2", "dm response two", turn=2, speaker="Mira")
 
-        assert manager._episode_texts == ["dm response one", "dm response two"]
+        assert len(manager._episode_texts) == 2
+        assert "Player: player input" in manager._episode_texts[0]
+        assert "DM: dm response one" in manager._episode_texts[0]
+        assert "Player (Mira): player input 2" in manager._episode_texts[1]
+        assert "DM: dm response two" in manager._episode_texts[1]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -447,6 +451,95 @@ class TestMemoryManagerMemoRAG:
         await manager.end_of_session(llm_fn=_async_summarise)
 
         assert manager._session_number == initial_session
+
+    async def test_end_of_session_is_idempotent_without_new_turns(
+        self, tmp_path: Path
+    ) -> None:
+        """Repeated end_of_session calls without new turns must not duplicate clues
+        or double-increment _session_number."""
+        manager, _ = _make_manager(tmp_path)
+        manager._embedder = MagicMock()
+        manager._embedder.create = AsyncMock(
+            side_effect=lambda texts: _fixed_embed_fn(texts)
+        )
+        manager.memo_store = MemoRAGStore()
+        manager._raptor_path = tmp_path / "test_campaign" / "raptor_tree.json"
+        manager._memo_path = tmp_path / "test_campaign" / "memo_rag.json"
+
+        await manager.record_turn("I promise to protect Yaa", "Kofi nods solemnly.", turn=1)
+
+        async def _summarise(prompt: str) -> str:
+            return "Player promised to protect Yaa"
+
+        await manager.end_of_session(llm_fn=_summarise)
+        assert manager._session_number == 1
+        clue_count = len(manager.memo_store.clues)
+        assert clue_count == 1
+        assert manager._episode_texts == []
+
+        # Calling end_of_session again without new turns is a no-op
+        await manager.end_of_session(llm_fn=_summarise)
+        assert manager._session_number == 1
+        assert len(manager.memo_store.clues) == clue_count
+
+        # Adding a new turn processes only the new turn for MemoRAG
+        prompts_seen: list[str] = []
+
+        async def _capture_summarise(prompt: str) -> str:
+            prompts_seen.append(prompt)
+            return "Player found the lantern"
+
+        await manager.record_turn("I grab the lantern", "It glows warmly.", turn=2)
+        await manager.end_of_session(llm_fn=_capture_summarise)
+        assert manager._session_number == 2
+        assert len(manager.memo_store.clues) == 2
+        assert any("I grab the lantern" in p and "protect Yaa" not in p for p in prompts_seen)
+
+    async def test_raptor_rebuild_after_reload_preserves_prior_session_episodes(
+        self, tmp_path: Path
+    ) -> None:
+        """Reloading MemoryManager in a fresh process must keep prior RAPTOR leaves."""
+        from src.dm.memory.manager import MemoryManager
+
+        manager1, _ = _make_manager(tmp_path)
+        manager1._embedder = MagicMock()
+        manager1._embedder.create = AsyncMock(
+            side_effect=lambda texts: _fixed_embed_fn(texts)
+        )
+        manager1._raptor_path = tmp_path / "test_campaign" / "raptor_tree.json"
+        manager1._memo_path = tmp_path / "test_campaign" / "memo_rag.json"
+        manager1.memo_store = MemoRAGStore()
+
+        await manager1.record_turn("Session one secret", "Anansi smiles.", turn=1)
+        await manager1.end_of_session(llm_fn=_async_summarise)
+        assert manager1.raptor_tree is not None
+        assert any("Session one secret" in t for t in manager1.raptor_tree.leaf_texts())
+
+        # Reload in a fresh MemoryManager instance
+        mock_graph2 = AsyncMock()
+        mock_graph2.setup = AsyncMock()
+        mock_graph2.add_episode = AsyncMock()
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph2),
+        ):
+            manager2 = MemoryManager(memory_dir=tmp_path)
+            await manager2.load("test_campaign")
+        manager2._embedder = MagicMock()
+        manager2._embedder.create = AsyncMock(
+            side_effect=lambda texts: _fixed_embed_fn(texts)
+        )
+
+        await manager2.record_turn("Session two choice", "The vault opens.", turn=2)
+        await manager2.rebuild_raptor(llm_fn=_async_summarise)
+
+        assert manager2.raptor_tree is not None
+        leaves = manager2.raptor_tree.leaf_texts()
+        assert any("Session one secret" in t for t in leaves)
+        assert any("Session two choice" in t for t in leaves)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -32,6 +32,7 @@ Run via ``src/main.py --interface web`` (adds ``--host``/``--port`` flags).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
 import uuid
@@ -361,7 +362,11 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
         return {"command": "reset"}
 
     if cmd == "fullreset":
-        await session.memory.full_reset()
+        reset_fn = getattr(session.dm, "full_reset", None)
+        if callable(reset_fn) and inspect.iscoroutinefunction(reset_fn):
+            await reset_fn()
+        else:
+            await session.memory.full_reset()
         return {"command": "fullreset"}
 
     if cmd == "save":
@@ -471,8 +476,9 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
     recv_task = asyncio.create_task(_receiver())
 
     try:
-        # -- Opening narration (sent only once) ----------------------------
+        # -- Opening narration or resume recap (sent only once) -----------
         if not session.started:
+            resuming = getattr(session.dm, "has_saved_session", False) is True
             try:
                 opening = await session.dm.start_campaign()
                 session.started = True
@@ -482,7 +488,9 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
 
             for result in session.dm.last_roll_results:
                 await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
-            await websocket.send_json({"type": "opening", "content": opening})
+            await websocket.send_json(
+                {"type": "opening", "content": opening, "resumed": resuming}
+            )
         else:
             await websocket.send_json({"type": "reconnected"})
 

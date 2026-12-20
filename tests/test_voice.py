@@ -156,3 +156,34 @@ def test_streamer_does_not_synthesize_when_muted():
     streamer.finish()
     assert streamer.dispatched == ["Silent narration here."]
     assert tts.calls == []
+
+
+async def test_voice_session_speaks_resume_recap_and_calls_dm_full_reset(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.interface import cli, voice
+
+    dm = MagicMock()
+    dm.has_saved_session = True
+    dm.personality.name = "The Sage"
+    dm.campaign.characters = []
+    dm.active_character_index = 0
+    dm.last_roll_results = []
+    dm.rules = MagicMock()
+    dm.start_campaign = AsyncMock(return_value="**Previously on…**\n\nYou found the shrine.")
+    dm.end_session = AsyncMock()
+    dm.full_reset = AsyncMock()
+
+    mem = MagicMock()
+    mem.full_reset = AsyncMock()
+
+    spoken: list[str] = []
+    monkeypatch.setattr(voice, "_speak_text", lambda text, _tts: spoken.append(text))
+    monkeypatch.setattr(cli, "_confirm", lambda *_a, **_kw: True)
+    inputs = iter(["/fullreset", "/quit"])
+    monkeypatch.setattr(voice.console, "input", lambda *_a, **_kw: next(inputs))
+
+    await voice.run_voice_session(dm, mem, MagicMock(), MagicMock())
+    assert spoken == ["**Previously on…**\n\nYou found the shrine."]
+    dm.full_reset.assert_awaited_once()
+    mem.full_reset.assert_not_awaited()

@@ -29,6 +29,7 @@ without them installed.  Install with::
 
 from __future__ import annotations
 
+import inspect
 import logging
 import queue
 import re
@@ -464,10 +465,12 @@ async def run_voice_session(
     rules = rules or dm.rules
     characters = dm.campaign.characters
 
+    resuming = getattr(dm, "has_saved_session", False) is True
+    banner_label = "Welcome back… " if resuming else "The adventure begins… "
     console.print()
     console.print(
         Rule(
-            f"[dim]The adventure begins… [/dim]"
+            f"[dim]{banner_label}[/dim]"
             f"[dim italic]DM: {dm.personality.name} · 🎙 voice mode[/dim italic]",
             style="dim green",
         )
@@ -476,7 +479,7 @@ async def run_voice_session(
         "[dim]Press [bold]Enter[/bold] to speak, or type your action / a /command.[/dim]"
     )
 
-    # Opening narration — spoken.
+    # Opening narration or session-resume recap — spoken.
     opening = await dm.start_campaign()
     cli.print_roll_results(dm.last_roll_results)
     _speak_text(opening, tts)
@@ -558,11 +561,15 @@ async def run_voice_session(
                 continue
             if lower == "/fullreset":
                 if cli._confirm(
-                    "Wipe BOTH the session window and the knowledge graph? "
-                    "This restarts the campaign from scratch."
+                    "Wipe session history, knowledge graph, summaries, scene progress, "
+                    "and live character state? This restarts the campaign from Scene 1."
                 ):
                     with console.status("[red]Resetting…[/red]", spinner="dots"):
-                        await memory.full_reset()
+                        reset_fn = getattr(dm, "full_reset", None)
+                        if callable(reset_fn) and inspect.iscoroutinefunction(reset_fn):
+                            await reset_fn()
+                        else:
+                            await memory.full_reset()
                     console.print("[red]Full reset complete.[/red]")
                 continue
 

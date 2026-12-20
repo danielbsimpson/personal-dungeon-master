@@ -533,3 +533,34 @@ def test_start_session_includes_state_and_active_character(client):
     assert data["narrative_state"] == "exploration"
     assert data["in_combat"] is False
     assert data["active_character"] == "Aldric"
+
+
+def test_websocket_opening_marks_resumed_session():
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_mock_session()
+    session.dm.has_saved_session = True
+    session.dm.start_campaign = AsyncMock(return_value="**Previously on…**\n\nYou entered the vault.")
+    _sessions[sid] = session
+
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                data = ws.receive_json()
+                assert data["type"] == "opening"
+                assert data["resumed"] is True
+                assert "Previously on" in data["content"]
+    finally:
+        _sessions.pop(sid, None)
+
+
+def test_command_fullreset_uses_dm_full_reset(session_client):
+    client, sid = session_client
+    from src.interface.web import _sessions
+
+    dm = _sessions[sid].dm
+    dm.full_reset = AsyncMock()
+    resp = client.post(f"/session/{sid}/command", json={"command": "fullreset"})
+    assert resp.status_code == 200
+    assert resp.json()["command"] == "fullreset"
+    dm.full_reset.assert_awaited_once()

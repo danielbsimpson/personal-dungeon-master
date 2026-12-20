@@ -237,6 +237,10 @@ class RaptorTree:
 
         return new_indices
 
+    def leaf_texts(self) -> list[str]:
+        """Return the raw episode texts stored at leaf level 0."""
+        return [n.text for n in self.nodes if n.level == 0]
+
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------

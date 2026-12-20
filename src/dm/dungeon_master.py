@@ -35,6 +35,7 @@ from src.dm.context_builder import (
 )
 from src.dm.memory.character_state import CharacterLiveState, CharacterStateStore
 from src.dm.memory.manager import MemoryManager
+from src.dm.memory.memo_rag import MemoRAGStore
 from src.dm.personality import DEFAULT_PERSONALITY, DMPersonality
 from src.llm.base import LLMProvider
 from src.rules.loader import RulesReference
@@ -86,7 +87,11 @@ class DungeonMaster:
         self._memory = memory
         self._settings = settings or _default_settings
         self._personality: DMPersonality = personality or DEFAULT_PERSONALITY
-        self._turn: int = 0
+        raw_turn = getattr(memory, "turn_count", 0)
+        self._turn: int = (
+            raw_turn if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) else 0
+        )
+        self._resumed: bool = False
         self._state: NarrativeState = NarrativeState.EXPLORATION
         self._last_roll_results: list = []
         self._active_character_index: int = 0
@@ -181,19 +186,108 @@ class DungeonMaster:
     # Public API
     # ------------------------------------------------------------------
 
+    @property
+    def has_saved_session(self) -> bool:
+        """True when saved conversation history exists to resume from."""
+        msgs = self._memory.session_messages()
+        return isinstance(msgs, list) and len(msgs) > 0
+
+    @property
+    def is_resumed(self) -> bool:
+        """True if the most recent :meth:`start_campaign` resumed a saved session."""
+        return self._resumed
+
+    async def resume_campaign(self) -> str:
+        """Return a concise ``Previously on…`` recap of the saved session.
+
+        Does not append a turn to session history or re-run the Scene 1
+        opening narration.
+        """
+        msgs = self._memory.session_messages()
+        recent = msgs[-6:] if isinstance(msgs, list) else []
+        transcript_lines = []
+        for msg in recent:
+            role = "Player" if msg.get("role") == "user" else "DM"
+            content = str(msg.get("content", "")).strip()
+            if content:
+                transcript_lines.append(f"{role}: {content}")
+
+        scene_info = self.get_scene_info()
+        scene_line = (
+            f"Current scene: Scene {scene_info['number']} of {scene_info['total']} — {scene_info['title']}"
+            if scene_info.get("total")
+            else ""
+        )
+
+        clue_lines: list[str] = []
+        memo_store = getattr(self._memory, "memo_store", None)
+        if isinstance(memo_store, MemoRAGStore) and memo_store.clues:
+            clue_lines = [c.text for c in memo_store.clues[-5:]]
+
+        context_parts = [p for p in [scene_line] if p]
+        if clue_lines:
+            context_parts.append("Key clues:\n" + "\n".join(f"- {c}" for c in clue_lines))
+        if transcript_lines:
+            context_parts.append("Recent turns:\n" + "\n\n".join(transcript_lines))
+        recap_context = "\n\n".join(context_parts)
+
+        recap = ""
+        try:
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the Dungeon Master welcoming a returning player back to an "
+                        "ongoing tabletop RPG campaign. Write a concise 'Previously on…' recap "
+                        "(3-5 sentences) summarizing where the adventure left off using only "
+                        "the provided history and clues. Do NOT restart from the beginning, "
+                        "invent new events, or reveal future scenes."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"{recap_context}\n\n"
+                        "Please give a brief 'Previously on…' recap and invite the player to continue."
+                    ),
+                },
+            ]
+            recap = (
+                self._llm.complete(messages, temperature=self._settings.dm_temperature) or ""
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Session resume recap LLM call failed (%s); using fallback.", exc)
+
+        if not recap:
+            fallback_parts = ["**Previously on…**"]
+            if scene_line:
+                fallback_parts.append(scene_line)
+            if transcript_lines:
+                fallback_parts.append(
+                    "Where you left off:\n" + "\n\n".join(transcript_lines[-2:])
+                )
+            recap = "\n\n".join(fallback_parts)
+        elif not recap.lstrip("*# ").lower().startswith("previously on"):
+            recap = f"**Previously on…**\n\n{recap}"
+
+        self._last_roll_results = []
+        self._resumed = True
+        return recap
+
     async def start_campaign(self) -> str:
         """
-        Deliver the opening narration for the campaign.
-
-        Builds the full system prompt (without player input) and asks the LLM
-        to introduce the adventure.  Records the opening as turn 0 so the
-        graph starts accumulating facts from the first scene.
+        Deliver the opening narration for a fresh campaign, or a concise
+        ``Previously on…`` recap when saved session history exists.
 
         Returns
         -------
         str
-            The DM's opening narration.
+            The DM's opening narration or session-resume recap.
         """
+        if self.has_saved_session:
+            return await self.resume_campaign()
+
+        self._resumed = False
         system_prompt = await build_system_prompt(
             campaign=self._campaign,
             rules=self._rules,
@@ -222,6 +316,18 @@ class DungeonMaster:
         await self._memory.record_turn("(campaign start)", response, self._turn)
         self._state = detect_dm_state_transition(response, self._state)
         return response
+
+    async def full_reset(self) -> None:
+        """Reset all persisted memory and live DM state back to Scene 1."""
+        await self._memory.full_reset()
+        self._turn = 0
+        self._state = NarrativeState.EXPLORATION
+        self._resumed = False
+        self._last_roll_results = []
+        self._clear_pending_turn()
+        chars = getattr(self._campaign, "characters", None)
+        if isinstance(chars, list):
+            self._character_state.sync_party(chars)
 
     async def respond(self, player_input: str, speaker: str | None = None) -> str:
         """
