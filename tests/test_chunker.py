@@ -664,3 +664,51 @@ class TestSceneIndexSpoilerGuard:
         )
         assert segments == []
 
+    @pytest.mark.asyncio
+    async def test_no_future_scene_tokens_leak_at_every_progress_index(self):
+        """Across a 3-scene corpus, verify zero leaks at progress 0, 1, and 2."""
+        scene_tokens = [
+            "SCENE0_ONLY_TOKEN",
+            "SCENE1_SECRET_TOKEN",
+            "SCENE2_FINAL_TOKEN",
+        ]
+        chunks = [
+            CampaignChunk(
+                index=s * 2 + part,
+                text=f"Text for {scene_tokens[s]} part {part}.",
+                scene_header=f"Scene {s + 1}",
+                act="Act 1",
+                start_char=(s * 2 + part) * 40,
+                end_char=(s * 2 + part + 1) * 40,
+                scene_index=s,
+            )
+            for s in range(3)
+            for part in range(2)
+        ]
+        embeddings = [[1.0, 0.0, 0.0] for _ in chunks]
+        index = await CampaignIndex.build(chunks, _mock_embed, _mock_summarise, "test")
+        query = " ".join(scene_tokens)
+        q_emb = (await _mock_embed([query]))[0]
+
+        for progress in range(3):
+            forbidden = scene_tokens[progress + 1 :]
+            sem_hits = index.retrieve(
+                query_embedding=q_emb,
+                progress_index=progress,
+                top_chunks=10,
+                query_text=query,
+            )
+            bm25_hits = [c for _, c in index.bm25_index.search(query, top_k=10, progress_index=progress)]
+            segs = extract_segments(
+                retrieved=chunks,  # adversarially pass all chunks
+                all_chunks=chunks,
+                all_embeddings=embeddings,
+                adjacency_threshold=0.0,
+                max_window=6,
+                progress_index=progress,
+            )
+            combined = " ".join([c.text for c in sem_hits + bm25_hits] + segs)
+            assert scene_tokens[progress] in combined
+            for token in forbidden:
+                assert token not in combined, f"Leaked {token} at progress={progress}"
+

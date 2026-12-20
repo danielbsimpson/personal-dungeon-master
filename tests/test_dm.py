@@ -216,6 +216,9 @@ class TestBuildSystemPrompt:
         # Full creature mechanics (Coldstone's Warden & Vault Ooze)
         assert "AC 20" in prompt
         assert "60" in prompt
+        assert "Speed 30 ft" in prompt
+        assert "Lightning, Poison" in prompt
+        assert "Blinded, Charmed" in prompt
         assert "Magic Resistance" in prompt
         assert "Spell Immunity" in prompt
         assert "Longsword" in prompt

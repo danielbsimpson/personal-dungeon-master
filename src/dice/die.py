@@ -89,9 +89,9 @@ class RollResult:
     kept: int | None = None
 
     @property
-    def natural_d20(self) -> int | None:
-        """Return the kept natural d20 value, or ``None`` if not a single d20 roll."""
-        if self.die is not Die.D20 or not self.rolls:
+    def kept_roll(self) -> int | None:
+        """Return the kept die value for single-die or adv/disadv rolls."""
+        if not self.rolls:
             return None
         if self.kept is not None:
             return self.kept
@@ -102,6 +102,13 @@ class RollResult:
         if self.disadvantage:
             return min(self.rolls)
         return None
+
+    @property
+    def natural_d20(self) -> int | None:
+        """Return the kept natural d20 value, or ``None`` if not a single d20 roll."""
+        if self.die is not Die.D20:
+            return None
+        return self.kept_roll
 
     @property
     def is_critical_success(self) -> bool:

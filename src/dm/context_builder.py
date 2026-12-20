@@ -29,7 +29,7 @@ import logging
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from src.campaign.compressor import compress
-from src.campaign.parser import Character, Creature, ParsedCampaign
+from src.campaign.parser import AbilityScores, Character, Creature, ParsedCampaign
 from src.campaign.segment_extractor import extract_segments
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DMPersonality
@@ -139,7 +139,7 @@ def _ability_mod(score: int) -> str:
     return f"{(score - 10) // 2:+d}"
 
 
-def _format_ability_scores(ab) -> str:
+def _format_ability_scores(ab: AbilityScores) -> str:
     """Format an AbilityScores model with scores and modifiers."""
     return (
         f"STR {ab.strength} ({_ability_mod(ab.strength)})  "
@@ -149,6 +149,19 @@ def _format_ability_scores(ab) -> str:
         f"WIS {ab.wisdom} ({_ability_mod(ab.wisdom)})  "
         f"CHA {ab.charisma} ({_ability_mod(ab.charisma)})"
     )
+
+
+def _format_named_bullets(items: list[dict[str, str]]) -> list[str]:
+    """Format ``[{name, description}]`` entries as markdown bullet lines."""
+    lines: list[str] = []
+    for entry in items:
+        name = entry.get("name", "").strip()
+        desc = entry.get("description", "").strip()
+        if name and desc:
+            lines.append(f"- **{name}:** {desc}")
+        elif name:
+            lines.append(f"- **{name}**")
+    return lines
 
 
 def _format_character(char: Character) -> str:
@@ -206,13 +219,7 @@ def _format_character(char: Character) -> str:
 
     if char.features:
         lines.append("**Features:**")
-        for f in char.features:
-            name = f.get("name", "").strip()
-            desc = f.get("description", "").strip()
-            if name and desc:
-                lines.append(f"- **{name}:** {desc}")
-            elif name:
-                lines.append(f"- **{name}**")
+        lines.extend(_format_named_bullets(char.features))
 
     return "\n".join(lines)
 
@@ -271,22 +278,10 @@ def _format_creature(c: Creature, *, compact: bool = False) -> str:
         lines.append(c.flavor_text.strip())
     if c.traits:
         lines.append("**Traits:**")
-        for t in c.traits:
-            name = t.get("name", "").strip()
-            desc = t.get("description", "").strip()
-            if name and desc:
-                lines.append(f"- **{name}:** {desc}")
-            elif name:
-                lines.append(f"- **{name}**")
+        lines.extend(_format_named_bullets(c.traits))
     if c.actions:
         lines.append("**Actions:**")
-        for a in c.actions:
-            name = a.get("name", "").strip()
-            desc = a.get("description", "").strip()
-            if name and desc:
-                lines.append(f"- **{name}:** {desc}")
-            elif name:
-                lines.append(f"- **{name}**")
+        lines.extend(_format_named_bullets(c.actions))
     if c.encounter_notes:
         lines.append(f"**Encounter Notes:** {c.encounter_notes.strip()}")
 
@@ -492,35 +487,15 @@ async def build_system_prompt(
             allowed_book_chars = budget_chars - static_chars
 
         allowed_book_chars = max(0, allowed_book_chars)
-        if allowed_book_chars >= 200 and book_text.strip():
-            truncated_book = book_text[-allowed_book_chars:]
-            book_section = f"{book_header}{truncated_book.strip()}"
-            sections = [
-                persona_section,
-                rules_section,
-                summary_section,
-                char_section,
-                creatures_section,
-                book_section,
-            ]
-        elif allowed_book_chars > 0 and book_text.strip():
-            book_section = f"{book_header}{book_text[-allowed_book_chars:].strip()}"
-            sections = [
-                persona_section,
-                rules_section,
-                summary_section,
-                char_section,
-                creatures_section,
-                book_section,
-            ]
-        else:
-            sections = [
-                persona_section,
-                rules_section,
-                summary_section,
-                char_section,
-                creatures_section,
-            ]
+        sections = [
+            persona_section,
+            rules_section,
+            summary_section,
+            char_section,
+            creatures_section,
+        ]
+        if allowed_book_chars > 0 and book_text.strip():
+            sections.append(f"{book_header}{book_text[-allowed_book_chars:].strip()}")
         if memory_section:
             sections.append(memory_section)
         prompt = sep.join(sections)

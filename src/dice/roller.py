@@ -30,12 +30,17 @@ from src.dice.die import Die, RollRequest, RollResult
 # ---------------------------------------------------------------------------
 _rng: Random = Random(secrets.randbits(128))
 
+# Shared dice specification fragment: [<N>]d<X> [+/-<mod>] [adv|disadv]
+_DICE_SPEC_PATTERN = (
+    r"(?P<count>\d+)?d(?P<faces>\d+)"
+    r"(?:\s*(?P<sign>[+-])\s*(?P<mod>\d+))?"
+    r"(?:\s+\(?(?P<mode>advantage|disadvantage|adv|disadv|dis)\)?)?"
+)
+
 # Regex that matches [ROLL: <label> [<N>]d<X> [+/-<mod>] [adv|disadv]]
 # Label may contain letters, digits, spaces (captured lazily).
 _TAG_RE = re.compile(
-    r"\[ROLL:\s*(?P<label>[^\]]+?)\s+(?P<count>\d+)?d(?P<faces>\d+)"
-    r"(?:\s*(?P<sign>[+-])\s*(?P<mod>\d+))?"
-    r"(?:\s+\(?(?P<mode>advantage|disadvantage|adv|disadv|dis)\)?)?\s*\]",
+    rf"\[ROLL:\s*(?P<label>[^\]]+?)\s+{_DICE_SPEC_PATTERN}\s*\]",
     re.IGNORECASE,
 )
 
@@ -258,11 +263,7 @@ def format_result(result: RollResult) -> str:
         roll_str = "physical"
     elif has_mode:
         expr_count = 1
-        kept_val = (
-            result.kept
-            if result.kept is not None
-            else (max(result.rolls) if result.advantage else min(result.rolls))
-        )
+        kept_val = result.kept_roll
         roll_str = "[" + ", ".join(str(r) for r in result.rolls) + f" → kept {kept_val}]"
     elif len(result.rolls) == 1:
         expr_count = 1
@@ -294,12 +295,7 @@ def format_result(result: RollResult) -> str:
 
 
 # Player-expression regex: [N]d<faces>[+/-mod] [adv|disadv]
-_EXPR_RE = re.compile(
-    r"^(?P<count>\d+)?d(?P<faces>\d+)"
-    r"(?:\s*(?P<sign>[+-])\s*(?P<mod>\d+))?"
-    r"(?:\s+\(?(?P<mode>advantage|disadvantage|adv|disadv|dis)\)?)?$",
-    re.IGNORECASE,
-)
+_EXPR_RE = re.compile(rf"^{_DICE_SPEC_PATTERN}$", re.IGNORECASE)
 
 
 def parse_player_expression(expr: str, label: str = "roll") -> "RollRequest | None":

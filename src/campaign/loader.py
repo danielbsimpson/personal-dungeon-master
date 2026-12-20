@@ -128,19 +128,20 @@ async def enrich_campaign(
             ``parsed.name`` (never derived from ``README.md`` content).
     """
     import pickle
-    import re
 
     from src.campaign.chunker import semantic_chunk, semantic_chunk_scenes
     from src.campaign.index import build_or_load_index
     from src.config import settings as _settings
 
-    raw_name = (campaign_name or parsed.name or "").strip()
-    if not raw_name:
-        first_line = parsed.summary.split("\n")[0].strip() if parsed.summary else ""
-        raw_name = re.sub(r"[^A-Za-z0-9._-]+", "_", first_line).strip("_") or "campaign"
+    cache_name = (campaign_name or parsed.name or "").strip()
+    if not cache_name:
+        raise ValueError(
+            "enrich_campaign requires a canonical campaign name "
+            "(pass campaign_name or set parsed.name)."
+        )
 
     # Derive cache paths under the canonical campaign directory.
-    cache_dir = memory_dir / raw_name
+    cache_dir = memory_dir / cache_name
     chunks_cache = cache_dir / "campaign_chunks.pkl"
     index_cache = cache_dir / "campaign_index.pkl"
     rebuilt_chunks = False
@@ -166,7 +167,7 @@ async def enrich_campaign(
             parsed.chunks = []
 
     if not parsed.chunks:
-        log.info("Building semantic chunks for campaign '%s'...", raw_name)
+        log.info("Building semantic chunks for campaign '%s'...", cache_name)
         if parsed.scenes:
             parsed.chunks = await semantic_chunk_scenes(
                 parsed.scenes,
@@ -201,6 +202,6 @@ async def enrich_campaign(
         chunks=parsed.chunks,
         embed_fn=embed_fn,
         summarise_fn=summarise_fn,
-        campaign_name=raw_name,
+        campaign_name=cache_name,
         cache_path=index_cache,
     )

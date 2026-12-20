@@ -384,11 +384,7 @@ def print_roll_results(results: list[RollResult]) -> None:
         elif result.advantage or result.disadvantage:
             mode_label = "Advantage" if result.advantage else "Disadvantage"
             rolls_str = ", ".join(str(r) for r in result.rolls)
-            kept_val = (
-                result.kept
-                if result.kept is not None
-                else (max(result.rolls) if result.advantage else min(result.rolls))
-            )
+            kept_val = result.kept_roll
             rolls_part = (
                 f"[dim]{mode_label}:[/dim] [cyan]{rolls_str}[/cyan] "
                 f"[dim](kept {kept_val})[/dim]{mod_str}"

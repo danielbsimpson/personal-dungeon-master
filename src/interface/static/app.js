@@ -287,9 +287,16 @@ function appendRollCard(result) {
   const modeTag = result.advantage
     ? ' <span class="roll-mode-tag">ADV</span>'
     : (result.disadvantage ? ' <span class="roll-mode-tag">DISADV</span>' : '');
-  const rollsStr = result.rolls && result.rolls.length > 0
-    ? result.rolls.join(', ') + (hasMode && result.kept != null ? ` → kept ${result.kept}` : '')
-    : 'physical roll';
+  let rollsStr = 'physical roll';
+  if (result.rolls && result.rolls.length > 0) {
+    rollsStr = result.rolls.join(', ');
+    if (hasMode) {
+      const keptVal = result.kept != null
+        ? result.kept
+        : (result.advantage ? Math.max(...result.rolls) : Math.min(...result.rolls));
+      rollsStr += ` → kept ${keptVal}`;
+    }
+  }
 
   let cardClass = 'roll-card';
   let critTag = '';
