@@ -110,6 +110,7 @@ async def enrich_campaign(
     embed_fn: Callable[[list[str]], Awaitable[list[list[float]]]],
     summarise_fn: Callable[[str], Awaitable[str]],
     memory_dir: Path,
+    campaign_name: str | None = None,
 ) -> None:
     """
     Build (or load from cache) the semantic chunks and hierarchical index for
@@ -123,39 +124,66 @@ async def enrich_campaign(
         embed_fn: Async embedder — returns a vector per input string.
         summarise_fn: Async LLM function — returns a summary string.
         memory_dir: Base memory directory (e.g. settings.memory_dir).
+        campaign_name: Optional canonical campaign folder name. Defaults to
+            ``parsed.name`` (never derived from ``README.md`` content).
     """
-    from src.campaign.chunker import semantic_chunk
+    import pickle
+    import re
+
+    from src.campaign.chunker import semantic_chunk, semantic_chunk_scenes
     from src.campaign.index import build_or_load_index
     from src.config import settings as _settings
 
-    campaign_name = parsed.summary[:40].split("\n")[0].strip() or "campaign"
+    raw_name = (campaign_name or parsed.name or "").strip()
+    if not raw_name:
+        first_line = parsed.summary.split("\n")[0].strip() if parsed.summary else ""
+        raw_name = re.sub(r"[^A-Za-z0-9._-]+", "_", first_line).strip("_") or "campaign"
 
-    # Derive cache paths
-    cache_dir = memory_dir / campaign_name
+    # Derive cache paths under the canonical campaign directory.
+    cache_dir = memory_dir / raw_name
     chunks_cache = cache_dir / "campaign_chunks.pkl"
     index_cache = cache_dir / "campaign_index.pkl"
-
-    import pickle
+    rebuilt_chunks = False
 
     # ── Chunks (Phase A) ─────────────────────────────────────────────────────
     if chunks_cache.exists():
         log.info("Loading cached campaign chunks from '%s'.", chunks_cache)
         try:
             with open(chunks_cache, "rb") as f:
-                parsed.chunks = pickle.load(f)  # noqa: S301 — trusted local file
+                loaded_chunks = pickle.load(f)  # noqa: S301 — trusted local file
+            # Rebuild legacy caches missing scene_index when scenes are available.
+            if parsed.scenes and any(
+                getattr(c, "scene_index", None) is None for c in loaded_chunks
+            ):
+                log.info(
+                    "Cached chunks lack scene_index metadata; rebuilding chunks and index."
+                )
+                parsed.chunks = []
+            else:
+                parsed.chunks = loaded_chunks
         except Exception as exc:
             log.warning("Failed to load cached chunks (%s); rebuilding.", exc)
             parsed.chunks = []
 
     if not parsed.chunks:
-        log.info("Building semantic chunks for campaign...")
-        parsed.chunks = await semantic_chunk(
-            parsed.raw_book,
-            embed_fn,
-            breakpoint_threshold=_settings.chunk_breakpoint_threshold,
-            min_chunk_sentences=_settings.chunk_min_sentences,
-            max_chunk_sentences=_settings.chunk_max_sentences,
-        )
+        log.info("Building semantic chunks for campaign '%s'...", raw_name)
+        if parsed.scenes:
+            parsed.chunks = await semantic_chunk_scenes(
+                parsed.scenes,
+                embed_fn,
+                breakpoint_threshold=_settings.chunk_breakpoint_threshold,
+                min_chunk_sentences=_settings.chunk_min_sentences,
+                max_chunk_sentences=_settings.chunk_max_sentences,
+            )
+        else:
+            parsed.chunks = await semantic_chunk(
+                parsed.raw_book,
+                embed_fn,
+                breakpoint_threshold=_settings.chunk_breakpoint_threshold,
+                min_chunk_sentences=_settings.chunk_min_sentences,
+                max_chunk_sentences=_settings.chunk_max_sentences,
+            )
+        rebuilt_chunks = True
         cache_dir.mkdir(parents=True, exist_ok=True)
         with open(chunks_cache, "wb") as f:
             pickle.dump(parsed.chunks, f)
@@ -166,10 +194,13 @@ async def enrich_campaign(
         return
 
     # ── Hierarchical index (Phase C) ─────────────────────────────────────────
+    if rebuilt_chunks and index_cache.exists():
+        index_cache.unlink()
+
     parsed.index = await build_or_load_index(
         chunks=parsed.chunks,
         embed_fn=embed_fn,
         summarise_fn=summarise_fn,
-        campaign_name=campaign_name,
+        campaign_name=raw_name,
         cache_path=index_cache,
     )

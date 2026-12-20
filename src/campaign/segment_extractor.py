@@ -30,14 +30,16 @@ def extract_segments(
     all_embeddings: list[list[float]],
     adjacency_threshold: float = 0.72,
     max_window: int = 3,
+    progress_index: int | None = None,
 ) -> list[str]:
     """
     Expand each retrieved chunk into a contiguous narrative segment.
 
     For each retrieved chunk, looks at neighbouring chunks (up to max_window
     in each direction). A neighbour is included when its cosine similarity to
-    the retrieved chunk exceeds adjacency_threshold. Overlapping windows are
-    merged into a single segment.
+    the retrieved chunk exceeds adjacency_threshold and (when *progress_index*
+    is given) its ``effective_scene_index <= progress_index``. Overlapping
+    windows are merged into a single segment.
 
     Args:
         retrieved: Chunks returned by the hierarchical index.
@@ -45,6 +47,7 @@ def extract_segments(
         all_embeddings: Embedding vectors aligned with all_chunks by position.
         adjacency_threshold: Minimum cosine similarity to include a neighbour.
         max_window: Maximum number of chunks to expand on each side.
+        progress_index: Optional spoiler-guard scene index ceiling.
 
     Returns:
         List of merged segment texts, deduplicated and in narrative order.
@@ -65,6 +68,8 @@ def extract_segments(
             continue
         if hit.index not in chunk_by_idx:
             continue
+        if progress_index is not None and hit.effective_scene_index > progress_index:
+            continue
 
         _, hit_emb = chunk_by_idx[hit.index]
         start = hit.index
@@ -75,7 +80,9 @@ def extract_segments(
             prev_idx = hit.index - step
             if prev_idx < 0 or prev_idx not in chunk_by_idx:
                 break
-            _, prev_emb = chunk_by_idx[prev_idx]
+            prev_chunk, prev_emb = chunk_by_idx[prev_idx]
+            if progress_index is not None and prev_chunk.effective_scene_index > progress_index:
+                break
             if _cosine(hit_emb, prev_emb) < adjacency_threshold:
                 break
             start = prev_idx
@@ -85,7 +92,9 @@ def extract_segments(
             next_idx = hit.index + step
             if next_idx not in chunk_by_idx:
                 break
-            _, next_emb = chunk_by_idx[next_idx]
+            next_chunk, next_emb = chunk_by_idx[next_idx]
+            if progress_index is not None and next_chunk.effective_scene_index > progress_index:
+                break
             if _cosine(hit_emb, next_emb) < adjacency_threshold:
                 break
             end = next_idx

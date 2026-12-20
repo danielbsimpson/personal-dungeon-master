@@ -314,6 +314,43 @@ def test_command_personality_unknown(session_client):
     assert resp.status_code == 400
 
 
+def test_command_scene_info_and_advance(session_client):
+    client, sid = session_client
+    from src.interface.web import _sessions
+
+    dm = _sessions[sid].dm
+    dm.get_scene_info.return_value = {
+        "index": 0,
+        "number": 1,
+        "total": 3,
+        "title": "Arrival in Millhaven",
+        "unlocked_scenes": [{"number": 1, "title": "Arrival in Millhaven"}],
+    }
+    dm.advance_scene.return_value = {
+        "index": 1,
+        "number": 2,
+        "total": 3,
+        "title": "The Old Mill",
+        "unlocked_scenes": [
+            {"number": 1, "title": "Arrival in Millhaven"},
+            {"number": 2, "title": "The Old Mill"},
+        ],
+        "advanced": True,
+    }
+
+    r_info = client.post(f"/session/{sid}/command", json={"command": "scene"})
+    assert r_info.status_code == 200
+    assert r_info.json()["data"]["number"] == 1
+
+    r_next = client.post(f"/session/{sid}/command", json={"command": "scene", "scene": "next"})
+    assert r_next.status_code == 200
+    assert r_next.json()["data"]["number"] == 2
+
+    dm.advance_scene.side_effect = ValueError("Cannot move backwards")
+    r_bad = client.post(f"/session/{sid}/command", json={"command": "scene", "scene": "1"})
+    assert r_bad.status_code == 400
+
+
 # ---------------------------------------------------------------------------
 # Path traversal guard — GET /campaign/{name}/image/{filename}
 # (The endpoint is defined in Phase 13; this test verifies the guard logic

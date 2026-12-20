@@ -550,3 +550,117 @@ class TestRetrievalConfig:
         assert cfg.top_chunks > 0
         assert cfg.graph_results > 0
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ticket #3 — Scene-index spoiler guard & boundary clamping
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestSceneIndexSpoilerGuard:
+    def _make_multi_chunk_scene_corpus(self) -> tuple[list[CampaignChunk], list[list[float]]]:
+        """Two scenes, 3 chunks each: Scene 0 has chunks 0..2, Scene 1 has chunks 3..5."""
+        texts = [
+            "Scene one intro: Millhaven stands above the flooded river.",
+            "Scene one middle: Bram Kettler waits inside the Silver Sorn inn.",
+            "Scene one end: The cider boy mentions the old submerged mill.",
+            "Scene two secret: SECRET_WARDEN_TOKEN guards the inner vault.",
+            "Scene two middle: SECRET_OOZE_TOKEN feeds on loose parchment.",
+            "Scene two end: SECRET_CANISTER_TOKEN lies behind the iron grille.",
+        ]
+        chunks = [
+            CampaignChunk(
+                index=i,
+                text=t,
+                scene_header="Scene 1" if i < 3 else "Scene 2",
+                act="Act 1",
+                start_char=i * 60,
+                end_char=(i + 1) * 60,
+                scene_index=0 if i < 3 else 1,
+            )
+            for i, t in enumerate(texts)
+        ]
+        # Make all embeddings identical direction so adjacency expansion tries to cross scenes.
+        embeddings = [[1.0, 0.0, 0.0] for _ in chunks]
+        return chunks, embeddings
+
+    @pytest.mark.asyncio
+    async def test_semantic_chunk_scenes_assigns_scene_index_and_prevents_straddling(self):
+        from src.campaign.chunker import semantic_chunk_scenes
+
+        scenes = [
+            "## SCENE 1 — Village\nRain falls. The inn is warm. Bram waits inside. Ask the locals.",
+            "## SCENE 2 — Vault\nWater rises. SECRET_FUTURE_TOKEN sleeps below. An iron lock bars the way.",
+        ]
+        chunks = await semantic_chunk_scenes(
+            scenes, _mock_embed, min_chunk_sentences=1, max_chunk_sentences=2
+        )
+        assert len(chunks) >= 4
+        # Sequential global indices
+        assert [c.index for c in chunks] == list(range(len(chunks)))
+        # Every chunk in scene 0 contains zero text from scene 1
+        s0 = [c for c in chunks if c.scene_index == 0]
+        s1 = [c for c in chunks if c.scene_index == 1]
+        assert len(s0) >= 2
+        assert len(s1) >= 2
+        assert all("SECRET_FUTURE_TOKEN" not in c.text for c in s0)
+        assert any("SECRET_FUTURE_TOKEN" in c.text for c in s1)
+
+    @pytest.mark.asyncio
+    async def test_retrieve_at_progress_zero_surfaces_later_chunks_of_scene_zero_only(self):
+        chunks, _ = self._make_multi_chunk_scene_corpus()
+        index = await CampaignIndex.build(chunks, _mock_embed, _mock_summarise, "test")
+        query_emb = (await _mock_embed(["cider boy submerged mill"]))[0]
+        results = index.retrieve(
+            query_embedding=query_emb,
+            progress_index=0,
+            top_chunks=5,
+            query_text="cider boy submerged mill SECRET_WARDEN_TOKEN",
+        )
+        texts = " ".join(c.text for c in results)
+        # Chunks 1 and 2 of scene 0 must be reachable at progress 0!
+        assert any(c.index == 2 for c in results), "Expected chunk 2 of scene 0 to be retrieved"
+        assert all(c.effective_scene_index == 0 for c in results)
+        assert "SECRET_WARDEN_TOKEN" not in texts
+        assert "SECRET_OOZE_TOKEN" not in texts
+        assert "SECRET_CANISTER_TOKEN" not in texts
+
+    def test_bm25_filters_by_scene_index_not_chunk_index(self):
+        chunks, _ = self._make_multi_chunk_scene_corpus()
+        bm25 = BM25CampaignIndex(chunks)
+        # Searching for a term in chunk 2 (still scene 0) succeeds at progress 0
+        hits_s0 = bm25.search("cider boy", top_k=5, progress_index=0)
+        assert any(c.index == 2 for _, c in hits_s0)
+        # Searching for a term in scene 1 yields nothing at progress 0
+        hits_s1 = bm25.search("SECRET_WARDEN_TOKEN", top_k=5, progress_index=0)
+        assert hits_s1 == []
+
+    def test_extract_segments_clamps_expansion_to_progress_index(self):
+        chunks, embeddings = self._make_multi_chunk_scene_corpus()
+        # Hit is the last chunk of Scene 0 (index 2); with threshold=0.0 and
+        # max_window=3 it would expand into Scene 1 (indices 3..5) unless clamped.
+        segments = extract_segments(
+            retrieved=[chunks[2]],
+            all_chunks=chunks,
+            all_embeddings=embeddings,
+            adjacency_threshold=0.0,
+            max_window=3,
+            progress_index=0,
+        )
+        combined = "\n".join(segments)
+        assert "cider boy" in combined
+        assert "SECRET_WARDEN_TOKEN" not in combined
+        assert "SECRET_OOZE_TOKEN" not in combined
+        assert "SECRET_CANISTER_TOKEN" not in combined
+
+    def test_extract_segments_drops_hits_beyond_progress_index(self):
+        chunks, embeddings = self._make_multi_chunk_scene_corpus()
+        segments = extract_segments(
+            retrieved=[chunks[3]],
+            all_chunks=chunks,
+            all_embeddings=embeddings,
+            adjacency_threshold=0.0,
+            max_window=2,
+            progress_index=0,
+        )
+        assert segments == []
+

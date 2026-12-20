@@ -25,6 +25,16 @@ class CampaignChunk:
     act: str            # top-level act or chapter label if present
     start_char: int     # character offset in original document
     end_char: int
+    scene_index: int | None = None
+
+    @property
+    def effective_scene_index(self) -> int:
+        """Scene index for spoiler-guard filtering.
+
+        Falls back to ``self.index`` for legacy pickled chunks or synthetic
+        test chunks constructed without an explicit ``scene_index``.
+        """
+        return self.index if self.scene_index is None else self.scene_index
 
 
 def _sentences(text: str) -> list[str]:
@@ -131,3 +141,72 @@ async def semantic_chunk(
         )
 
     return chunks
+
+
+_SCENE_HEADING_RE = re.compile(
+    r"^(?:#{1,3}|SCENE:|ACT:|CHAPTER:)\s*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+async def semantic_chunk_scenes(
+    scenes: list[str],
+    embed_fn: Callable[[list[str]], Awaitable[list[list[float]]]],
+    breakpoint_threshold: float = 0.75,
+    min_chunk_sentences: int = 3,
+    max_chunk_sentences: int = 40,
+) -> list[CampaignChunk]:
+    """Segment each scene independently so no chunk ever straddles a scene boundary.
+
+    Assigns sequential global ``index`` values across the full campaign while
+    tagging every chunk with its exact zero-based ``scene_index``.
+    """
+    all_chunks: list[CampaignChunk] = []
+    global_idx = 0
+    char_base = 0
+    current_act = "Introduction"
+
+    for scene_idx, scene_text in enumerate(scenes):
+        if not scene_text.strip():
+            char_base += len(scene_text) + 2
+            continue
+
+        # Detect scene header (and optional act header) from this scene block.
+        scene_header = f"Scene {scene_idx + 1}"
+        m = _SCENE_HEADING_RE.search(scene_text)
+        if m:
+            scene_header = m.group(1).strip()
+
+        scene_chunks = await semantic_chunk(
+            scene_text,
+            embed_fn,
+            breakpoint_threshold=breakpoint_threshold,
+            min_chunk_sentences=min_chunk_sentences,
+            max_chunk_sentences=max_chunk_sentences,
+        )
+
+        for chunk in scene_chunks:
+            # Preserve act continuity across scenes if the chunk didn't introduce a new act.
+            act = chunk.act if chunk.act != "Introduction" else current_act
+            current_act = act
+            header = (
+                chunk.scene_header
+                if chunk.scene_header != "Prologue"
+                else scene_header
+            )
+            all_chunks.append(
+                CampaignChunk(
+                    index=global_idx,
+                    text=chunk.text,
+                    scene_header=header,
+                    act=act,
+                    start_char=char_base + chunk.start_char,
+                    end_char=char_base + chunk.end_char,
+                    scene_index=scene_idx,
+                )
+            )
+            global_idx += 1
+
+        char_base += len(scene_text) + 2  # account for "\n\n" separator
+
+    return all_chunks

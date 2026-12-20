@@ -177,17 +177,19 @@ class CampaignIndex:
         relevant_acts = {self.act_summaries[i].act for i in best_act_indices}
 
         # Pass 2: retrieve fine-grained chunks within relevant acts
-        # Apply spoiler guard: only chunks whose index <= progress_index
+        # Apply spoiler guard: only chunks whose scene_index <= progress_index
         candidate_chunks = [
             (i, c)
             for i, c in enumerate(self.chunks)
-            if c.act in relevant_acts and c.index <= progress_index
+            if c.act in relevant_acts and c.effective_scene_index <= progress_index
         ]
 
         if not candidate_chunks:
             # Fallback: ignore act filter but still respect spoiler guard
             candidate_chunks = [
-                (i, c) for i, c in enumerate(self.chunks) if c.index <= progress_index
+                (i, c)
+                for i, c in enumerate(self.chunks)
+                if c.effective_scene_index <= progress_index
             ]
 
         chunk_scores = [

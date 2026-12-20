@@ -395,12 +395,14 @@ async def build_system_prompt(
                     top_chunks=retrieval_cfg.top_chunks,
                     query_text=query,
                 )
-                # Phase D + G: RSE with state-driven adjacency window.
+                # Phase D + G: RSE with state-driven adjacency window, clamped
+                # strictly to the spoiler-guard scene boundary.
                 segments = extract_segments(
                     retrieved=retrieved_chunks,
                     all_chunks=campaign.chunks,
                     all_embeddings=campaign.index.chunk_embeddings,
                     max_window=retrieval_cfg.adjacency_window,
+                    progress_index=memory.campaign_progress,
                 )
                 # Phase F + G: compress when enabled for this state.
                 if segments and retrieval_cfg.compress and llm_fn is not None:

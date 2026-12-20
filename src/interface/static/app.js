@@ -363,6 +363,7 @@ document.querySelectorAll('.quick-btn').forEach(btn => {
     if (cmd === 'rules') return promptModal('Rules Lookup', 'e.g. grapple, concentration', handleRules);
     if (cmd === 'status')  runCommand({ command: 'status' });
     if (cmd === 'journal') runCommand({ command: 'journal' });
+    if (cmd === 'scene')   runCommand({ command: 'scene' });
   });
 });
 
@@ -405,7 +406,33 @@ function renderCommandResult(data) {
     addSystemMsg(`DM personality switched to ${p.name}.`);
     const pData = state.personalities.find(x => x.name === p.name);
     if (pData && state.avatar) state.avatar.switchPersonality(pData);
+  } else if (data.command === 'scene') {
+    appendSceneCard(data.data);
   }
+}
+
+function appendSceneCard(info) {
+  if (!info || !info.total) {
+    addSystemMsg('No scene markers found for this campaign.');
+    return;
+  }
+  const heading = `🗺 Scene ${info.number} of ${info.total}: ${info.title}`;
+  const items = (info.unlocked_scenes || []).map(s => {
+    const mark = s.number === info.number ? ' ◀ current' : '';
+    return `<li>${s.number}. ${s.title}${mark}</li>`;
+  }).join('');
+  const div = document.createElement('div');
+  div.className = 'info-card';
+  div.innerHTML = `<h3>${heading}</h3><ul style="padding-left:1.2rem;margin-bottom:.6rem">${items}</ul>`;
+  if (info.number < info.total) {
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'quick-btn';
+    nextBtn.textContent = 'Next Scene →';
+    nextBtn.addEventListener('click', () => runCommand({ command: 'scene', scene: 'next' }));
+    div.appendChild(nextBtn);
+  }
+  chatLog.appendChild(div);
+  scrollToBottom();
 }
 
 function appendStatusCard(char) {

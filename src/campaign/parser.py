@@ -189,6 +189,7 @@ class ParsedCampaign:
     scenes: list[str]        # each element is one scene's full text (including its header)
     scene_titles: list[str]  # e.g. ["Arrival in Millhaven", ...]
     raw_book: str
+    name: str = ""
     # Phase A/C: populated by enrich_campaign() after initial parse
     chunks: list["CampaignChunk"] = field(default_factory=list)
     index: "CampaignIndex | None" = None
@@ -589,4 +590,5 @@ def parse_campaign(campaign: "Campaign") -> ParsedCampaign:  # noqa: F821
         scenes=scenes,
         scene_titles=scene_titles,
         raw_book=raw_book,
+        name=campaign.name,
     )

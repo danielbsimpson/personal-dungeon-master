@@ -45,7 +45,7 @@ class BM25CampaignIndex:
             query: The player's current input.
             top_k: Maximum number of results to return.
             progress_index: Spoiler guard — if set, only chunks whose
-                ``chunk.index <= progress_index`` are returned.
+                ``chunk.effective_scene_index <= progress_index`` are returned.
 
         Returns:
             List of (score, chunk) tuples in descending BM25 score order.
@@ -64,7 +64,7 @@ class BM25CampaignIndex:
                 # BM25Okapi returns 0 for non-matching chunks; skip them.
                 break
             chunk = self.chunks[idx]
-            if progress_index is not None and chunk.index > progress_index:
+            if progress_index is not None and chunk.effective_scene_index > progress_index:
                 continue
             results.append((float(score), chunk))
             if len(results) >= top_k:

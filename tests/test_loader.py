@@ -93,3 +93,86 @@ class TestLoadCampaigns:
         _make_valid_campaign(tmp_path, "campaign-a")
         campaigns = load_campaigns(tmp_path)
         assert [c.name for c in campaigns] == ["campaign-a", "campaign-b"]
+
+
+class TestEnrichCampaignCache:
+    @pytest.mark.asyncio
+    async def test_uses_canonical_folder_name_not_readme_title(self, tmp_path):
+        from src.campaign.loader import enrich_campaign
+        from src.campaign.parser import parse_campaign
+
+        campaigns_dir = tmp_path / "campaigns"
+        campaigns_dir.mkdir(parents=True, exist_ok=True)
+        folder = _make_valid_campaign(campaigns_dir, "safe-folder")
+        # Re-write README with Windows-illegal path characters
+        (folder / "README.md").write_text(
+            "# Title: With / Illegal? Chars*\nA test summary.",
+            encoding="utf-8",
+        )
+        meta = load_campaigns(tmp_path / "campaigns")[0]
+        parsed = parse_campaign(meta)
+
+        async def _embed(texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        async def _summarise(prompt: str) -> str:
+            return "Summary."
+
+        memory_dir = tmp_path / "memory"
+        await enrich_campaign(
+            parsed=parsed,
+            embed_fn=_embed,
+            summarise_fn=_summarise,
+            memory_dir=memory_dir,
+        )
+
+        cache_dir = memory_dir / "safe-folder"
+        assert (cache_dir / "campaign_chunks.pkl").exists()
+        assert (cache_dir / "campaign_index.pkl").exists()
+        assert all(c.scene_index == 0 for c in parsed.chunks)
+
+    @pytest.mark.asyncio
+    async def test_rebuilds_legacy_chunks_without_scene_index(self, tmp_path):
+        import pickle
+
+        from src.campaign.chunker import CampaignChunk
+        from src.campaign.loader import enrich_campaign
+        from src.campaign.parser import parse_campaign
+
+        campaigns_dir = tmp_path / "campaigns"
+        campaigns_dir.mkdir()
+        _make_valid_campaign(campaigns_dir, "legacy-camp")
+        meta = load_campaigns(campaigns_dir)[0]
+        parsed = parse_campaign(meta)
+
+        memory_dir = tmp_path / "memory"
+        cache_dir = memory_dir / "legacy-camp"
+        cache_dir.mkdir(parents=True)
+        legacy = [
+            CampaignChunk(
+                index=0,
+                text="Old chunk.",
+                scene_header="Scene 1",
+                act="Act 1",
+                start_char=0,
+                end_char=10,
+                scene_index=None,
+            )
+        ]
+        (cache_dir / "campaign_chunks.pkl").write_bytes(pickle.dumps(legacy))
+
+        async def _embed(texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        async def _summarise(prompt: str) -> str:
+            return "Summary."
+
+        await enrich_campaign(
+            parsed=parsed,
+            embed_fn=_embed,
+            summarise_fn=_summarise,
+            memory_dir=memory_dir,
+            campaign_name="legacy-camp",
+        )
+        assert parsed.chunks
+        assert all(c.scene_index is not None for c in parsed.chunks)

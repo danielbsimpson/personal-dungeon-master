@@ -112,3 +112,43 @@ class TestPrintRollResults:
         out = self._render([phys])
         assert "Physical roll" in out
         assert "15" in out
+
+
+class TestCmdScene:
+    def test_cmd_scene_shows_and_advances_scene(self):
+        from unittest.mock import MagicMock
+
+        dm = MagicMock()
+        dm.get_scene_info.return_value = {
+            "index": 0,
+            "number": 1,
+            "total": 3,
+            "title": "Arrival in Millhaven",
+            "unlocked_scenes": [{"number": 1, "title": "Arrival in Millhaven"}],
+        }
+        dm.advance_scene.return_value = {
+            "index": 1,
+            "number": 2,
+            "total": 3,
+            "title": "The Old Mill",
+            "unlocked_scenes": [
+                {"number": 1, "title": "Arrival in Millhaven"},
+                {"number": 2, "title": "The Old Mill"},
+            ],
+            "advanced": True,
+        }
+
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            cli._cmd_scene(dm)
+            cli._cmd_scene(dm, "next")
+        finally:
+            cli.console = orig
+
+        out = buf.getvalue()
+        assert "Scene 1 of 3" in out
+        assert "Arrival in Millhaven" in out
+        assert "Scene 2 of 3" in out
+        assert "The Old Mill" in out

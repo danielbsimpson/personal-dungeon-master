@@ -60,6 +60,7 @@ _COMMANDS: dict[str, str] = {
     "/journal": "Show knowledge graph entities and relationships",
     "/status": "Show character stats and inventory",
     "/party": "List party members or switch active  e.g. /party Aldric  /party 2",
+    "/scene [next|<n>]": "Show current scene or advance to the next/numbered scene",
     "/save": "Explicitly save the session state",
     "/reset": "Wipe the session window (graph preserved)",
     "/fullreset": "Wipe session window AND knowledge graph (restart campaign)",
@@ -581,6 +582,47 @@ def _cmd_party(dm: DungeonMaster, characters: list[Character], selector: str = "
     console.print()
 
 
+def _cmd_scene(dm: DungeonMaster, arg: str = "") -> None:
+    """Display the current scene or advance scenes via ``/scene``."""
+    try:
+        info = dm.advance_scene(arg) if arg.strip() else dm.get_scene_info()
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+
+    if info["total"] == 0:
+        console.print("[dim]No scene markers found for this campaign.[/dim]")
+        return
+
+    header = f"Scene {info['number']} of {info['total']}: {info['title']}"
+    if info.get("at_end"):
+        console.print(f"[yellow]Already at the final scene ({header}).[/yellow]")
+        return
+
+    lines = [f"[bold gold1]{header}[/bold gold1]"]
+    if info.get("unlocked_scenes"):
+        lines.append("")
+        for s in info["unlocked_scenes"]:
+            marker = " ◀ current" if s["number"] == info["number"] else ""
+            lines.append(f"  {s['number']}. {s['title']}{marker}")
+    if info["number"] < info["total"]:
+        lines.append("")
+        lines.append("[dim]Use /scene next or /scene <number> to advance.[/dim]")
+
+    title = "[bold green]Scene Advanced[/bold green]" if info.get("advanced") else "[bold cyan]Current Scene[/bold cyan]"
+    console.print()
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=title,
+            border_style="green" if info.get("advanced") else "cyan",
+            padding=(0, 2),
+            expand=False,
+        )
+    )
+    console.print()
+
+
 async def _cmd_journal(memory: MemoryManager) -> None:
     entities = await memory.get_entities()
     if not entities:
@@ -801,6 +843,14 @@ async def run_session(
 
             if lower.startswith("/party "):
                 _cmd_party(dm, characters, raw[7:].strip())
+                continue
+
+            if lower == "/scene":
+                _cmd_scene(dm)
+                continue
+
+            if lower.startswith("/scene "):
+                _cmd_scene(dm, raw[7:].strip())
                 continue
 
             if lower == "/journal":

@@ -519,6 +519,78 @@ class DungeonMaster:
             )
             self._memory.advance_progress(next_section)
 
+    def get_scene_info(self) -> dict:
+        """Return current scene status without revealing locked future scene titles."""
+        titles = self._campaign.scene_titles
+        total = len(titles)
+        if total == 0:
+            return {
+                "index": 0,
+                "number": 0,
+                "total": 0,
+                "title": "",
+                "unlocked_scenes": [],
+            }
+        idx = min(max(self._memory.campaign_progress, 0), total - 1)
+        return {
+            "index": idx,
+            "number": idx + 1,
+            "total": total,
+            "title": titles[idx],
+            "unlocked_scenes": [
+                {"number": i + 1, "title": t}
+                for i, t in enumerate(titles)
+                if i <= idx
+            ],
+        }
+
+    def advance_scene(self, target: str | int | None = None) -> dict:
+        """Advance the spoiler-guard scene pointer forward via ``/scene``.
+
+        Parameters
+        ----------
+        target:
+            ``None``/empty to inspect, ``"next"`` to advance one scene, or a
+            1-based scene number (int or digit string) to jump forward.
+
+        Raises
+        ------
+        ValueError
+            If *target* is malformed, out of range, or earlier than the
+            current scene.
+        """
+        info = self.get_scene_info()
+        total = info["total"]
+        current_idx = info["index"]
+
+        if target is None or str(target).strip() == "":
+            return {**info, "advanced": False}
+
+        raw = str(target).strip().lower()
+        if raw == "next":
+            if current_idx + 1 >= total:
+                return {**info, "advanced": False, "at_end": True}
+            self._memory.advance_progress(current_idx + 1)
+            return {**self.get_scene_info(), "advanced": True}
+
+        if raw.isdigit():
+            num = int(raw)
+            if num < 1 or num > total:
+                raise ValueError(
+                    f"Scene number must be between 1 and {total}, got {num}."
+                )
+            target_idx = num - 1
+            if target_idx < current_idx:
+                raise ValueError(
+                    f"Cannot move backwards from scene {current_idx + 1} to scene {num}."
+                )
+            if target_idx == current_idx:
+                return {**info, "advanced": False}
+            self._memory.advance_progress(target_idx)
+            return {**self.get_scene_info(), "advanced": True}
+
+        raise ValueError("Usage: /scene [next|<number>]")
+
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------

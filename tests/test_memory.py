@@ -215,3 +215,26 @@ class TestMemoryManagerResetSession:
         assert manager._session.messages() == []  # type: ignore[union-attr]
         assert graph_dir.exists()  # graph untouched
 
+    async def test_full_reset_removes_campaign_index_caches(self, tmp_path: Path) -> None:
+        """full_reset deletes campaign_chunks.pkl and campaign_index.pkl."""
+        manager, mock_graph = _make_manager(tmp_path)
+        mock_graph.close = AsyncMock()
+        mock_graph.setup = AsyncMock()
+        campaign_dir = tmp_path / "test_campaign"
+        chunks_cache = campaign_dir / "campaign_chunks.pkl"
+        index_cache = campaign_dir / "campaign_index.pkl"
+        chunks_cache.write_bytes(b"chunks")
+        index_cache.write_bytes(b"index")
+
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph),
+        ):
+            await manager.full_reset()
+
+        assert not chunks_cache.exists()
+        assert not index_cache.exists()
+

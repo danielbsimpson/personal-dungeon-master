@@ -233,6 +233,7 @@ async def _run_session(
             embed_fn=memory.embed,
             summarise_fn=_summarise_fn,
             memory_dir=settings.memory_dir,
+            campaign_name=selected.name,
         )
         if parsed.index is not None:
             console.print(

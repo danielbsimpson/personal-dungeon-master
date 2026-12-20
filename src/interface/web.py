@@ -105,6 +105,7 @@ class CommandRequest(BaseModel):
     expr: Optional[str] = None     # /roll <expr>
     personality: Optional[str] = None  # /personality switch
     topic: Optional[str] = None    # /rules <topic>
+    scene: Optional[str] = None    # /scene [next|<number>]
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +229,7 @@ async def start_session(body: StartRequest) -> dict:
             embed_fn=memory.embed,
             summarise_fn=_summarise,
             memory_dir=cfg.memory_dir,
+            campaign_name=selected.name,
         )
     except Exception as exc:
         log.warning("enrich_campaign skipped: %s", exc)
@@ -331,6 +333,17 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             "command": "personality",
             "data": {"name": new_p.name, "slug": new_p.slug, "description": new_p.description},
         }
+
+    if cmd == "scene":
+        try:
+            info = (
+                session.dm.advance_scene(body.scene)
+                if body.scene
+                else session.dm.get_scene_info()
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"command": "scene", "data": info}
 
     raise HTTPException(status_code=400, detail=f"Unknown command: {cmd}")
 

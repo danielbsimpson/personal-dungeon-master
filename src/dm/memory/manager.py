@@ -440,13 +440,18 @@ class MemoryManager:
             gc.collect()  # encourage GC to release Kuzu file handles
             shutil.rmtree(db_path)
 
-        # Clear RAPTOR and MemoRAG artefacts
+        # Clear RAPTOR, MemoRAG, and campaign chunk/index caches
         self.raptor_tree = None
         self.memo_store = MemoRAGStore()
         if self._raptor_path is not None and self._raptor_path.exists():
             self._raptor_path.unlink()
         if self._memo_path is not None and self._memo_path.exists():
             self._memo_path.unlink()
+        campaign_dir = self._memory_dir / self._campaign_name
+        for cache_name in ("campaign_chunks.pkl", "campaign_index.pkl"):
+            cache_file = campaign_dir / cache_name
+            if cache_file.exists():
+                cache_file.unlink()
 
         llm_client, embedder = build_graphiti_clients(self._settings)
         self._graph = GraphitiStore(db_path, llm_client, embedder)

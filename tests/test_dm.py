@@ -815,3 +815,64 @@ class TestTwoPhaseRolls:
         assert dm._pending_player_input is None
         dm._memory.record_turn.assert_called_once_with("I wait.", "Nothing happens.", 1, None)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestSceneControl (Ticket #3)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestSceneControl:
+    def _make_dm(self, progress: int = 0) -> DungeonMaster:
+        llm = MagicMock()
+        llm.complete = MagicMock(return_value="ok")
+        memory = _make_memory(progress=progress)
+
+        def _adv(to_section: int) -> None:
+            if to_section > memory.campaign_progress:
+                memory.campaign_progress = to_section
+
+        memory.advance_progress = MagicMock(side_effect=_adv)
+        return DungeonMaster(llm, _make_campaign(), _make_rules(), memory)
+
+    def test_get_scene_info_hides_locked_future_scene_titles(self):
+        dm = self._make_dm(progress=0)
+        info = dm.get_scene_info()
+        assert info["index"] == 0
+        assert info["number"] == 1
+        assert info["total"] == 3
+        assert "Village Gate" in info["title"]
+        unlocked_titles = [s["title"] for s in info["unlocked_scenes"]]
+        assert len(unlocked_titles) == 1
+        assert all("Forest Path" not in t and "Dungeon" not in t for t in unlocked_titles)
+
+    def test_advance_scene_next(self):
+        dm = self._make_dm(progress=0)
+        info = dm.advance_scene("next")
+        assert info["advanced"] is True
+        assert info["number"] == 2
+        assert "Forest Path" in info["title"]
+        assert "Dungeon" not in str(info["unlocked_scenes"])
+
+    def test_advance_scene_by_number(self):
+        dm = self._make_dm(progress=0)
+        info = dm.advance_scene("3")
+        assert info["advanced"] is True
+        assert info["number"] == 3
+        assert "Dungeon" in info["title"]
+
+    def test_advance_scene_at_end(self):
+        dm = self._make_dm(progress=2)
+        info = dm.advance_scene("next")
+        assert info["advanced"] is False
+        assert info["at_end"] is True
+        assert info["number"] == 3
+
+    def test_advance_scene_rejects_backwards_and_out_of_range(self):
+        dm = self._make_dm(progress=1)
+        with pytest.raises(ValueError):
+            dm.advance_scene("1")
+        with pytest.raises(ValueError):
+            dm.advance_scene("99")
+        with pytest.raises(ValueError):
+            dm.advance_scene("invalid")
+
