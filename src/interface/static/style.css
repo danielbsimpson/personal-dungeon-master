@@ -329,6 +329,41 @@ select:focus { border-color: var(--border-glow); }
 .roll-detail { color: var(--text-dim); font-size: .85rem; }
 .roll-total  { font-family: var(--font-heading); font-size: 1.1rem; color: var(--text-heading); }
 
+.roll-card--crit {
+  border-color: var(--green);
+  background: #142620;
+}
+.roll-card--fumble {
+  border-color: var(--red);
+  background: #281519;
+}
+.roll-mode-tag {
+  display: inline-block;
+  margin-left: .35rem;
+  padding: .05rem .35rem;
+  border-radius: 3px;
+  background: var(--border-glow);
+  color: var(--text-heading);
+  font-size: .65rem;
+  vertical-align: middle;
+}
+.roll-crit-tag {
+  font-family: var(--font-heading);
+  font-size: .72rem;
+  letter-spacing: .05em;
+  padding: .15rem .45rem;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.roll-crit-tag--success {
+  background: var(--green);
+  color: #0b1912;
+}
+.roll-crit-tag--fumble {
+  background: var(--red);
+  color: #fff;
+}
+
 /* System / info cards */
 .msg-system {
   align-self: center;

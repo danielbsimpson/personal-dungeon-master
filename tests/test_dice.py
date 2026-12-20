@@ -9,6 +9,7 @@ import pytest
 from src.dice.die import Die, RollRequest, RollResult
 from src.dice.roller import (
     format_result,
+    parse_player_expression,
     parse_roll_tags,
     placeholder_rolls,
     roll,
@@ -338,3 +339,184 @@ def test_placeholder_rolls_empty_requests():
     text = "No dice here, just story."
     result = placeholder_rolls(text, [])
     assert result == text
+
+
+# ---------------------------------------------------------------------------
+# Ticket #1: modifier-less tags, omitted counts, adv/disadv, Nat 1 / Nat 20
+# ---------------------------------------------------------------------------
+
+
+def test_parse_tag_without_modifier():
+    tags = parse_roll_tags("[ROLL: perception 1d20] and [ROLL: damage 2d6]")
+    assert len(tags) == 2
+    assert tags[0].label == "perception"
+    assert tags[0].die == Die.D20
+    assert tags[0].count == 1
+    assert tags[0].modifier == 0
+    assert tags[1].label == "damage"
+    assert tags[1].die == Die.D6
+    assert tags[1].count == 2
+    assert tags[1].modifier == 0
+
+
+def test_parse_tag_omitted_count():
+    tags = parse_roll_tags("[ROLL: insight d20+3] and [ROLL: luck d20]")
+    assert len(tags) == 2
+    assert tags[0].count == 1
+    assert tags[0].die == Die.D20
+    assert tags[0].modifier == 3
+    assert tags[1].count == 1
+    assert tags[1].die == Die.D20
+    assert tags[1].modifier == 0
+
+
+def test_parse_tag_with_spaces_around_sign():
+    tags = parse_roll_tags("[ROLL: attack 1d20 + 5]")
+    assert len(tags) == 1
+    assert tags[0].modifier == 5
+
+
+@pytest.mark.parametrize("mode", ["adv", "advantage", "(adv)", "(advantage)"])
+def test_parse_tag_advantage(mode: str):
+    tags = parse_roll_tags(f"[ROLL: stealth 1d20+2 {mode}]")
+    assert len(tags) == 1
+    assert tags[0].advantage is True
+    assert tags[0].disadvantage is False
+    assert tags[0].modifier == 2
+
+
+@pytest.mark.parametrize("mode", ["dis", "disadv", "disadvantage", "(disadv)"])
+def test_parse_tag_disadvantage(mode: str):
+    tags = parse_roll_tags(f"[ROLL: save d20-1 {mode}]")
+    assert len(tags) == 1
+    assert tags[0].advantage is False
+    assert tags[0].disadvantage is True
+    assert tags[0].count == 1
+    assert tags[0].modifier == -1
+
+
+def test_substitute_modifierless_tag():
+    text = "Roll [ROLL: damage 2d6]!"
+    tags = parse_roll_tags(text)
+    results = [roll(req, _rng=Random(1)) for req in tags]
+    out = substitute_rolls(text, results)
+    assert "[ROLL:" not in out
+    assert "Damage" in out
+
+
+def test_parse_player_expression_adv_and_disadv():
+    req_adv = parse_player_expression("d20+3 adv", label="check")
+    assert req_adv is not None
+    assert req_adv.advantage is True
+    assert req_adv.disadvantage is False
+    assert req_adv.count == 1
+    assert req_adv.modifier == 3
+
+    req_dis = parse_player_expression("1d20 disadvantage", label="save")
+    assert req_dis is not None
+    assert req_dis.advantage is False
+    assert req_dis.disadvantage is True
+    assert req_dis.count == 1
+    assert req_dis.modifier == 0
+
+    req_dis_short = parse_player_expression("d20-2 disadv")
+    assert req_dis_short is not None
+    assert req_dis_short.disadvantage is True
+    assert req_dis_short.modifier == -2
+
+
+def test_parse_player_expression_multi_die_no_mod():
+    req = parse_player_expression("2d6")
+    assert req is not None
+    assert req.count == 2
+    assert req.die == Die.D6
+    assert req.modifier == 0
+    assert req.advantage is False
+    assert req.disadvantage is False
+
+
+def test_roll_advantage_sets_metadata_and_kept():
+    req = RollRequest(label="attack", die=Die.D20, modifier=4, advantage=True)
+    result = roll(req, _rng=Random(7))
+    assert result.advantage is True
+    assert result.disadvantage is False
+    assert len(result.rolls) == 2
+    assert result.kept == max(result.rolls)
+    assert result.total == max(result.rolls) + 4
+    assert result.natural_d20 == max(result.rolls)
+
+
+def test_roll_disadvantage_sets_metadata_and_kept():
+    req = RollRequest(label="stealth", die=Die.D20, modifier=2, disadvantage=True)
+    result = roll(req, _rng=Random(7))
+    assert result.advantage is False
+    assert result.disadvantage is True
+    assert len(result.rolls) == 2
+    assert result.kept == min(result.rolls)
+    assert result.total == min(result.rolls) + 2
+    assert result.natural_d20 == min(result.rolls)
+
+
+def test_critical_success_and_failure_flags():
+    crit = RollResult(die=Die.D20, rolls=[20], modifier=3, total=23, label="attack", kept=20)
+    assert crit.natural_d20 == 20
+    assert crit.is_critical_success is True
+    assert crit.is_critical_failure is False
+
+    fumble = RollResult(die=Die.D20, rolls=[1], modifier=5, total=6, label="save", kept=1)
+    assert fumble.natural_d20 == 1
+    assert fumble.is_critical_success is False
+    assert fumble.is_critical_failure is True
+
+    # Advantage turning a 1 into a 20 is a crit success, not a fumble.
+    adv_crit = RollResult(
+        die=Die.D20, rolls=[1, 20], modifier=2, total=22, label="attack", advantage=True, kept=20
+    )
+    assert adv_crit.is_critical_success is True
+    assert adv_crit.is_critical_failure is False
+
+    # Disadvantage turning a 20 into a 1 is a crit failure, not a success.
+    dis_fumble = RollResult(
+        die=Die.D20, rolls=[20, 1], modifier=2, total=3, label="save", disadvantage=True, kept=1
+    )
+    assert dis_fumble.is_critical_failure is True
+    assert dis_fumble.is_critical_success is False
+
+    # Non-d20 rolling 1 or 20 is never a critical.
+    d6_one = RollResult(die=Die.D6, rolls=[1], modifier=0, total=1, label="damage", kept=1)
+    assert d6_one.natural_d20 is None
+    assert d6_one.is_critical_failure is False
+
+
+def test_format_result_advantage_and_disadvantage():
+    adv = RollResult(
+        die=Die.D20, rolls=[4, 17], modifier=3, total=20, label="stealth", advantage=True, kept=17
+    )
+    out = format_result(adv)
+    assert "1d20+3 adv" in out
+    assert "4" in out and "17" in out
+    assert "kept 17" in out
+    assert "20" in out
+
+    dis = RollResult(
+        die=Die.D20, rolls=[18, 5], modifier=-1, total=4, label="save", disadvantage=True, kept=5
+    )
+    out_dis = format_result(dis)
+    assert "1d20-1 disadv" in out_dis
+    assert "18" in out_dis and "5" in out_dis
+    assert "kept 5" in out_dis
+
+
+def test_format_result_nat20_and_nat1_highlights():
+    crit = RollResult(die=Die.D20, rolls=[20], modifier=5, total=25, label="attack", kept=20)
+    assert "CRITICAL SUCCESS (Nat 20)" in format_result(crit)
+
+    fumble = RollResult(die=Die.D20, rolls=[1], modifier=2, total=3, label="attack", kept=1)
+    assert "CRITICAL FAILURE (Nat 1)" in format_result(fumble)
+
+
+def test_format_result_physical_roll_no_dice_list():
+    physical = RollResult(die=Die.D20, rolls=[], modifier=3, total=15, label="check")
+    out = format_result(physical)
+    assert "15" in out
+    assert "Check" in out

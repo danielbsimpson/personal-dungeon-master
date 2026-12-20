@@ -112,8 +112,10 @@ has not yet encountered. Only reference content up to the current scene.
 throws, ability checks, conditions, spell effects). Use the rules reference provided.
 - When a player action warrants a dice check (attack, skill check, saving throw, \
 persuasion, deception, stealth, etc.), request the roll by emitting exactly one \
-[ROLL: <label> <NdX+modifier>] tag per check inline in your response. \
-Examples: [ROLL: attack 1d20+5]  [ROLL: persuasion 1d20+3]  [ROLL: damage 2d6+2]
+[ROLL: <label> <NdX+modifier>] tag per check inline in your response (append \
+`adv` or `disadv` when advantage or disadvantage applies). \
+Examples: [ROLL: attack 1d20+5]  [ROLL: persuasion 1d20+3]  [ROLL: damage 2d6]  \
+[ROLL: stealth 1d20+2 adv]
 - After emitting a [ROLL: ...] tag, STOP narrating the outcome. Do not describe \
 whether the action succeeds or fails — that narration comes in your next response, \
 once the roll result is provided to you.

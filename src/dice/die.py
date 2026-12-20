@@ -70,6 +70,13 @@ class RollResult:
         Final total (sum of kept rolls + modifier, floored at 1).
     label:
         Copied from the originating :class:`RollRequest`.
+    advantage:
+        Whether the roll was made with advantage (two dice, keep higher).
+    disadvantage:
+        Whether the roll was made with disadvantage (two dice, keep lower).
+    kept:
+        The kept die value for single-die rolls (including advantage/disadvantage).
+        ``None`` for multi-die sums or physical totals without individual dice.
     """
 
     die: Die
@@ -77,3 +84,31 @@ class RollResult:
     modifier: int = 0
     total: int = 0
     label: str = ""
+    advantage: bool = False
+    disadvantage: bool = False
+    kept: int | None = None
+
+    @property
+    def natural_d20(self) -> int | None:
+        """Return the kept natural d20 value, or ``None`` if not a single d20 roll."""
+        if self.die is not Die.D20 or not self.rolls:
+            return None
+        if self.kept is not None:
+            return self.kept
+        if len(self.rolls) == 1:
+            return self.rolls[0]
+        if self.advantage:
+            return max(self.rolls)
+        if self.disadvantage:
+            return min(self.rolls)
+        return None
+
+    @property
+    def is_critical_success(self) -> bool:
+        """``True`` when the kept natural d20 value is 20."""
+        return self.natural_d20 == 20
+
+    @property
+    def is_critical_failure(self) -> bool:
+        """``True`` when the kept natural d20 value is 1."""
+        return self.natural_d20 == 1

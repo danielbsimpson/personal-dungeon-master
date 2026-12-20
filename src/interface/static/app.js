@@ -283,16 +283,34 @@ function appendPlayerMessage(text) {
 function appendRollCard(result) {
   const modStr = result.modifier > 0 ? `+${result.modifier}` :
                  result.modifier < 0 ? `${result.modifier}` : '';
-  const rollsStr = result.rolls.join(', ');
+  const hasMode = result.advantage || result.disadvantage;
+  const modeTag = result.advantage
+    ? ' <span class="roll-mode-tag">ADV</span>'
+    : (result.disadvantage ? ' <span class="roll-mode-tag">DISADV</span>' : '');
+  const rollsStr = result.rolls && result.rolls.length > 0
+    ? result.rolls.join(', ') + (hasMode && result.kept != null ? ` → kept ${result.kept}` : '')
+    : 'physical roll';
+
+  let cardClass = 'roll-card';
+  let critTag = '';
+  if (result.critical_success) {
+    cardClass += ' roll-card--crit';
+    critTag = '<span class="roll-crit-tag roll-crit-tag--success">★ NAT 20!</span>';
+  } else if (result.critical_failure) {
+    cardClass += ' roll-card--fumble';
+    critTag = '<span class="roll-crit-tag roll-crit-tag--fumble">💀 NAT 1!</span>';
+  }
+
   const div = document.createElement('div');
-  div.className = 'roll-card';
+  div.className = cardClass;
   div.innerHTML = `
     <span class="roll-badge">d${result.die}</span>
     <div>
-      <div class="roll-label">🎲 ${result.label}</div>
+      <div class="roll-label">🎲 ${result.label}${modeTag}</div>
       <div class="roll-detail">Rolls: ${rollsStr}${modStr ? '  ' + modStr : ''}</div>
     </div>
     <div class="roll-total">${result.total}</div>
+    ${critTag}
   `;
   chatLog.appendChild(div);
   scrollToBottom();

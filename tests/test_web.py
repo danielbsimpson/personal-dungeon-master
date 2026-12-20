@@ -252,6 +252,19 @@ def test_command_roll_bad_expr(session_client):
     assert resp.status_code == 400
 
 
+def test_command_roll_advantage_metadata(session_client):
+    client, sid = session_client
+    resp = client.post(f"/session/{sid}/command", json={"command": "roll", "expr": "d20+3 adv"})
+    assert resp.status_code == 200
+    roll_data = resp.json()["data"]
+    assert roll_data["advantage"] is True
+    assert roll_data["disadvantage"] is False
+    assert len(roll_data["rolls"]) == 2
+    assert roll_data["kept"] == max(roll_data["rolls"])
+    assert "critical_success" in roll_data
+    assert "critical_failure" in roll_data
+
+
 def test_command_journal(session_client):
     client, sid = session_client
     resp = client.post(f"/session/{sid}/command", json={"command": "journal"})

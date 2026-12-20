@@ -474,6 +474,11 @@ def _roll_to_dict(result) -> dict:
         "rolls": result.rolls,
         "modifier": result.modifier,
         "total": result.total,
+        "advantage": bool(getattr(result, "advantage", False)),
+        "disadvantage": bool(getattr(result, "disadvantage", False)),
+        "kept": getattr(result, "kept", None),
+        "critical_success": bool(getattr(result, "is_critical_success", False)),
+        "critical_failure": bool(getattr(result, "is_critical_failure", False)),
     }
 
 

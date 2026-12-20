@@ -254,6 +254,10 @@ def prompt_player_rolls(roll_requests: list[RollRequest]) -> list[RollResult]:
             die_str += f"+{req.modifier}"
         elif req.modifier < 0:
             die_str += str(req.modifier)
+        if req.advantage:
+            die_str += " (advantage)"
+        elif req.disadvantage:
+            die_str += " (disadvantage)"
 
         console.print()
         console.print(
@@ -368,23 +372,49 @@ def print_roll_results(results: list[RollResult]) -> None:
     console.print()
     for result in results:
         die_badge = f"[bold white on dark_red] d{result.die.value} [/bold white on dark_red]"
-        rolls_str = ", ".join(str(r) for r in result.rolls)
         mod_str = ""
         if result.modifier > 0:
             mod_str = f"  +{result.modifier}"
         elif result.modifier < 0:
             mod_str = f"  {result.modifier}"
 
+        if not result.rolls:
+            rolls_part = "[dim]Physical roll[/dim]"
+        elif result.advantage or result.disadvantage:
+            mode_label = "Advantage" if result.advantage else "Disadvantage"
+            rolls_str = ", ".join(str(r) for r in result.rolls)
+            kept_val = (
+                result.kept
+                if result.kept is not None
+                else (max(result.rolls) if result.advantage else min(result.rolls))
+            )
+            rolls_part = (
+                f"[dim]{mode_label}:[/dim] [cyan]{rolls_str}[/cyan] "
+                f"[dim](kept {kept_val})[/dim]{mod_str}"
+            )
+        else:
+            rolls_str = ", ".join(str(r) for r in result.rolls)
+            rolls_part = f"[dim]Rolls:[/dim] [cyan]{rolls_str}[/cyan]{mod_str}"
+
+        border_style = "yellow"
+        crit_part = ""
+        if result.is_critical_success:
+            border_style = "bold bright_green"
+            crit_part = "  [bold bright_green]★ NAT 20 — CRITICAL![/bold bright_green]"
+        elif result.is_critical_failure:
+            border_style = "bold red"
+            crit_part = "  [bold red]💀 NAT 1 — FUMBLE![/bold red]"
+
         body = (
             f"{die_badge}  "
-            f"[dim]Rolls:[/dim] [cyan]{rolls_str}[/cyan]{mod_str}  "
-            f"[dim]Total:[/dim] [bold white]{result.total}[/bold white]"
+            f"{rolls_part}  "
+            f"[dim]Total:[/dim] [bold white]{result.total}[/bold white]{crit_part}"
         )
         console.print(
             Panel(
                 body,
                 title=f"[bold yellow]🎲 {result.label.title()}[/bold yellow]",
-                border_style="yellow",
+                border_style=border_style,
                 padding=(0, 1),
                 expand=False,
             )

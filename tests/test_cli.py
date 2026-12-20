@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from io import StringIO
+
+from rich.console import Console
+
 from src.campaign.parser import AbilityScores, Character
+from src.dice.die import Die, RollResult
+from src.interface import cli
 from src.interface.cli import _match_party_member, parse_speaker
 
 
@@ -71,3 +77,38 @@ class TestMatchPartyMember:
 
     def test_no_match_returns_none(self):
         assert _match_party_member(_PARTY, "Zephyr") is None
+
+
+class TestPrintRollResults:
+    def _render(self, results: list[RollResult]) -> str:
+        buf = StringIO()
+        test_console = Console(file=buf, force_terminal=False, width=120)
+        orig = cli.console
+        cli.console = test_console
+        try:
+            cli.print_roll_results(results)
+        finally:
+            cli.console = orig
+        return buf.getvalue()
+
+    def test_highlights_nat20_and_nat1(self):
+        crit = RollResult(die=Die.D20, rolls=[20], modifier=3, total=23, label="attack", kept=20)
+        fumble = RollResult(die=Die.D20, rolls=[1], modifier=2, total=3, label="save", kept=1)
+        out = self._render([crit, fumble])
+        assert "NAT 20" in out
+        assert "NAT 1" in out
+
+    def test_shows_advantage_and_kept_die(self):
+        adv = RollResult(
+            die=Die.D20, rolls=[4, 17], modifier=2, total=19, label="stealth", advantage=True, kept=17
+        )
+        out = self._render([adv])
+        assert "Advantage" in out
+        assert "kept 17" in out
+        assert "4, 17" in out
+
+    def test_handles_physical_roll(self):
+        phys = RollResult(die=Die.D20, rolls=[], modifier=3, total=15, label="check")
+        out = self._render([phys])
+        assert "Physical roll" in out
+        assert "15" in out
