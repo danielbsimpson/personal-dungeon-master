@@ -527,6 +527,12 @@ async def run_voice_session(
             if lower == "/personality":
                 cli._cmd_personality(dm)
                 continue
+            if lower == "/combat":
+                cli._cmd_combat(dm)
+                continue
+            if lower.startswith("/combat "):
+                cli._cmd_combat(dm, raw[8:].strip())
+                continue
             if lower == "/save":
                 console.print("[green]Session saved.[/green]")
                 continue

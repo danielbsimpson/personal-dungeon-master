@@ -177,3 +177,128 @@ class TestMemoryWarnings:
         out = buf.getvalue()
         assert "Memory degraded" in out
         assert "Embedding server unavailable" in out
+
+
+class TestPromptAndCombatCommand:
+    def _make_dm(self, characters: list[Character], state):
+        from unittest.mock import MagicMock
+
+        from src.dm.dungeon_master import DungeonMaster
+        from src.rules.loader import RulesReference
+
+        campaign = MagicMock()
+        campaign.characters = characters
+        campaign.scene_titles = []
+        llm = MagicMock()
+        llm.complete = MagicMock(return_value="ok")
+        rules = RulesReference(edition="5e", sections={"core": "core"})
+        memory = MagicMock()
+        memory.campaign_progress = 0
+        dm = DungeonMaster(llm, campaign, rules, memory)
+        dm._state = state
+        return dm
+
+    def test_format_player_prompt_single_and_multi_character(self):
+        from src.rules.reference import NarrativeState
+
+        solo_dm = self._make_dm([_char("Aldric")], NarrativeState.EXPLORATION)
+        solo_prompt = cli.format_player_prompt(solo_dm)
+        assert "EXPLORATION" in solo_prompt
+        assert "You" in solo_prompt
+
+        party_dm = self._make_dm(_PARTY, NarrativeState.COMBAT)
+        p1 = cli.format_player_prompt(party_dm)
+        assert "COMBAT" in p1
+        assert "Aldric Stormblade" in p1
+
+        party_dm.set_active_character(1)
+        p2 = cli.format_player_prompt(party_dm)
+        assert "COMBAT" in p2
+        assert "Mira" in p2
+
+    def test_cmd_combat_start_end_toggle_and_invalid(self):
+        from src.rules.reference import NarrativeState
+
+        dm = self._make_dm([_char("Aldric")], NarrativeState.EXPLORATION)
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            cli._cmd_combat(dm, "start")
+            assert dm.in_combat is True
+            cli._cmd_combat(dm, "end")
+            assert dm.in_combat is False
+            cli._cmd_combat(dm, "toggle")
+            assert dm.in_combat is True
+            cli._cmd_combat(dm, "bogus")
+        finally:
+            cli.console = orig
+
+        out = buf.getvalue()
+        assert "Combat mode" in out or "COMBAT" in out
+        assert "Usage: /combat" in out
+
+
+class TestPersonalityFlag:
+    def test_unknown_personality_flag_exits_with_clear_error(self):
+        from typer.testing import CliRunner
+
+        from src import main
+
+        runner = CliRunner()
+        result = runner.invoke(main.app, ["--personality", "The Nonexistent"])
+        assert result.exit_code == 1
+        assert "Unknown DM personality" in result.output
+
+    def test_valid_personality_flag_skips_interactive_picker(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from src import main
+        from src.dm.personality import get_personality
+
+        fake_campaign = MagicMock()
+        fake_campaign.name = "example-campaign"
+        fake_parsed = MagicMock()
+        fake_parsed.name = "example-campaign"
+        fake_memory = MagicMock()
+        fake_memory.load = AsyncMock()
+        fake_memory.embed = AsyncMock(return_value=[[0.1]])
+
+        mock_console = MagicMock()
+        mock_console.input = MagicMock(side_effect=AssertionError("picker should be skipped"))
+
+        captured = {}
+
+        def _fake_dm(**kwargs):
+            captured.update(kwargs)
+            return MagicMock()
+
+        with (
+            patch.object(main, "console", mock_console),
+            patch.object(main, "print_banner"),
+            patch.object(main, "print_campaign_header"),
+            patch.object(main, "load_campaigns", return_value=[fake_campaign]),
+            patch.object(main, "parse_campaign", return_value=fake_parsed),
+            patch.object(main, "load_rules", return_value=MagicMock()),
+            patch.object(main, "create_provider", return_value=MagicMock(context_window=4096)),
+            patch.object(main, "MemoryManager", return_value=fake_memory),
+            patch("src.campaign.loader.enrich_campaign", new_callable=AsyncMock),
+            patch.object(main, "DungeonMaster", side_effect=_fake_dm),
+            patch.object(main, "run_session", new_callable=AsyncMock),
+        ):
+            import asyncio
+
+            asyncio.run(
+                main._run_session(
+                    campaign_name="example-campaign",
+                    edition=None,
+                    provider=None,
+                    model=None,
+                    reset=False,
+                    voice=False,
+                    personality="The Bard",
+                )
+            )
+
+        mock_console.input.assert_not_called()
+        assert captured["personality"] == get_personality("The Bard")

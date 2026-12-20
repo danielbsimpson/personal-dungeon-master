@@ -53,6 +53,7 @@ from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DEFAULT_PERSONALITY, PERSONALITIES, get_personality
 from src.llm.factory import create_provider
 from src.rules.loader import RulesReference, load_rules
+from src.rules.reference import NarrativeState
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +107,8 @@ class CommandRequest(BaseModel):
     personality: Optional[str] = None  # /personality switch
     topic: Optional[str] = None    # /rules <topic>
     scene: Optional[str] = None    # /scene [next|<number>]
+    combat: Optional[str] = None   # /combat [start|end|toggle]
+    party: Optional[str] = None    # /party [name|number]
 
 
 # ---------------------------------------------------------------------------
@@ -254,13 +257,17 @@ async def start_session(body: StartRequest) -> dict:
     log.info("Session created: id=%s campaign='%s' personality='%s'",
              session_id, selected.name, personality.name)
 
-    return {
+    response = {
         "session_id": session_id,
         "campaign": selected.name,
         "personality": personality.name,
         "personality_slug": personality.slug,
         "memory_health": _memory_health_payload(memory, consume=False),
     }
+    ui_state = _session_ui_state(dm)
+    if ui_state is not None:
+        response.update(ui_state)
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +353,40 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"command": "scene", "data": info}
 
+    if cmd == "combat":
+        try:
+            result = session.dm.set_combat_mode(body.combat)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"command": "combat", "data": result}
+
+    if cmd == "party":
+        characters = session.campaign.characters
+        if body.party:
+            target = body.party.strip()
+            idx: Optional[int] = None
+            if target.isdigit():
+                candidate = int(target) - 1
+                if 0 <= candidate < len(characters):
+                    idx = candidate
+            else:
+                low = target.lower()
+                for i, c in enumerate(characters):
+                    if c.name.lower() == low or c.name.lower().startswith(low):
+                        idx = i
+                        break
+            if idx is None:
+                raise HTTPException(status_code=400, detail=f"No party member matches '{body.party}'")
+            session.dm.set_active_character(idx)
+        return {
+            "command": "party",
+            "data": {
+                "active_character": session.dm.active_character.name,
+                "active_index": session.dm.active_character_index,
+                "party": [c.name for c in characters],
+            },
+        }
+
     raise HTTPException(status_code=400, detail=f"Unknown command: {cmd}")
 
 
@@ -408,6 +449,7 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
             await websocket.send_json({"type": "reconnected"})
 
         last_degraded = await _send_memory_health(websocket, session.memory, last_degraded=False)
+        await _send_ui_state(websocket, session.dm)
 
         # -- Main message loop ---------------------------------------------
         while True:
@@ -479,8 +521,38 @@ async def _stream_response(
         for result in session.dm.last_roll_results:
             await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
         last_degraded = await _send_memory_health(websocket, session.memory, last_degraded)
+        await _send_ui_state(websocket, session.dm)
         await websocket.send_json({"type": "done"})
     return last_degraded
+
+
+def _session_ui_state(dm) -> dict | None:
+    """Return narrative mode and active party state when *dm* exposes real values."""
+    state = getattr(dm, "narrative_state", None)
+    if not isinstance(state, NarrativeState):
+        return None
+    active_char = getattr(dm, "active_character", None)
+    active_name = active_char.name if active_char is not None and isinstance(getattr(active_char, "name", None), str) else ""
+    campaign = getattr(dm, "campaign", None)
+    raw_chars = getattr(campaign, "characters", None)
+    party = (
+        [c.name for c in raw_chars if isinstance(getattr(c, "name", None), str)]
+        if isinstance(raw_chars, list)
+        else []
+    )
+    return {
+        "narrative_state": state.value,
+        "in_combat": state == NarrativeState.COMBAT,
+        "active_character": active_name,
+        "party": party,
+    }
+
+
+async def _send_ui_state(websocket: WebSocket, dm) -> None:
+    """Emit a ``state`` WebSocket event with the active mode and character."""
+    payload = _session_ui_state(dm)
+    if payload is not None:
+        await websocket.send_json({"type": "state", **payload})
 
 
 def _memory_health_payload(memory, *, consume: bool = False) -> dict:

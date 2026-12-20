@@ -46,6 +46,8 @@ const sceneImage        = $('scene-image');
 const imageCaption      = $('image-caption');
 const statusPanel       = $('status-panel');
 const chatHeader        = $('chat-header');
+const modeBadge         = $('mode-badge');
+const activeCharBadge   = $('active-character-badge');
 const memoryHealthBadge = $('memory-health-badge');
 const personalityModal  = $('personality-modal');
 const modalGrid         = $('modal-personality-grid');
@@ -130,6 +132,7 @@ startBtn.addEventListener('click', async () => {
     setupScreen.classList.add('hidden');
     gameScreen.classList.remove('hidden');
     if (chatHeader) chatHeader.classList.remove('hidden');
+    updateSessionHeader(data);
     updateMemoryHealth(data.memory_health);
 
     // Boot avatar with selected personality
@@ -221,6 +224,23 @@ function handleServerMsg(msg) {
     case 'memory_status':
       updateMemoryHealth(msg);
       break;
+
+    case 'state':
+      updateSessionHeader(msg);
+      break;
+  }
+}
+
+function updateSessionHeader(info) {
+  if (!info) return;
+  if (modeBadge && info.narrative_state) {
+    const mode = String(info.narrative_state).toUpperCase();
+    modeBadge.textContent = mode;
+    modeBadge.classList.toggle('status-badge--combat', mode === 'COMBAT');
+  }
+  if (activeCharBadge && info.active_character) {
+    activeCharBadge.textContent = info.active_character;
+    activeCharBadge.classList.remove('hidden');
   }
 }
 
@@ -362,6 +382,12 @@ function scrollToBottom() {
 function sendMessage() {
   const text = playerInput.value.trim();
   if (!text || state.streaming) return;
+  if (/^\/combat(?:\s+.*)?$/i.test(text)) {
+    const arg = text.slice(7).trim();
+    runCommand({ command: 'combat', combat: arg || 'toggle' });
+    playerInput.value = '';
+    return;
+  }
   appendPlayerMessage(text);
   sendWs({ type: 'message', content: text });
   playerInput.value = '';
@@ -392,6 +418,7 @@ document.querySelectorAll('.quick-btn').forEach(btn => {
     if (cmd === 'status')  runCommand({ command: 'status' });
     if (cmd === 'journal') runCommand({ command: 'journal' });
     if (cmd === 'scene')   runCommand({ command: 'scene' });
+    if (cmd === 'combat')  runCommand({ command: 'combat', combat: 'toggle' });
   });
 });
 
@@ -436,6 +463,19 @@ function renderCommandResult(data) {
     if (pData && state.avatar) state.avatar.switchPersonality(pData);
   } else if (data.command === 'scene') {
     appendSceneCard(data.data);
+  } else if (data.command === 'combat') {
+    updateSessionHeader({
+      narrative_state: data.data.state,
+      in_combat: data.data.in_combat,
+    });
+    addSystemMsg(
+      data.data.in_combat
+        ? 'Combat mode active — combat and condition rules stay loaded.'
+        : 'Combat mode ended — returned to exploration.'
+    );
+  } else if (data.command === 'party') {
+    updateSessionHeader({ active_character: data.data.active_character });
+    addSystemMsg(`Active character: ${data.data.active_character}`);
   }
 }
 

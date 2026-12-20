@@ -879,3 +879,126 @@ class TestSceneControl:
         with pytest.raises(ValueError):
             dm.advance_scene("invalid")
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestStickyCombat (Ticket #5)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestStickyCombat:
+    def test_combat_remains_sticky_on_neutral_player_input(self):
+        from src.dm.context_builder import detect_narrative_state
+
+        assert (
+            detect_narrative_state(
+                "I drink a healing potion and duck behind a pillar.",
+                current_state=NarrativeState.COMBAT,
+            )
+            == NarrativeState.COMBAT
+        )
+
+    def test_combat_exits_on_end_phrase_or_rest(self):
+        from src.dm.context_builder import detect_narrative_state
+
+        assert (
+            detect_narrative_state(
+                "The battle is over; I inspect the chest.",
+                current_state=NarrativeState.COMBAT,
+            )
+            == NarrativeState.EXPLORATION
+        )
+        assert (
+            detect_narrative_state(
+                "Combat ends and I persuade the bandit leader to surrender.",
+                current_state=NarrativeState.COMBAT,
+            )
+            == NarrativeState.SOCIAL
+        )
+        assert (
+            detect_narrative_state(
+                "We make camp and take a long rest.",
+                current_state=NarrativeState.COMBAT,
+            )
+            == NarrativeState.REST
+        )
+
+    def test_dm_response_transition_enters_and_exits_combat_without_clobbering(self):
+        from src.dm.context_builder import detect_dm_state_transition
+
+        assert (
+            detect_dm_state_transition(
+                "An ambush! Roll initiative!",
+                NarrativeState.EXPLORATION,
+            )
+            == NarrativeState.COMBAT
+        )
+        assert (
+            detect_dm_state_transition(
+                "The goblin raises its rusty shield and waits.",
+                NarrativeState.COMBAT,
+            )
+            == NarrativeState.COMBAT
+        )
+        assert (
+            detect_dm_state_transition(
+                "All enemies are defeated and silence returns.",
+                NarrativeState.COMBAT,
+            )
+            == NarrativeState.EXPLORATION
+        )
+        assert (
+            detect_dm_state_transition(
+                "The innkeeper smiles warmly.",
+                NarrativeState.SOCIAL,
+            )
+            == NarrativeState.SOCIAL
+        )
+
+    async def test_dm_keeps_combat_rules_loaded_across_non_keyword_turns(self):
+        llm = MagicMock()
+        llm.complete = MagicMock(side_effect=[
+            "The goblin snarls at you.",
+            "You duck behind the cart and drink your potion.",
+            "You stand up and inspect the room.",
+        ])
+        dm = DungeonMaster(llm, _make_campaign(), _make_rules(), _make_memory())
+
+        # Turn 1 enters combat.
+        await dm.respond("I attack the goblin!")
+        assert dm.narrative_state == NarrativeState.COMBAT
+        assert dm.in_combat is True
+
+        # Turn 2 has no combat keywords — combat & condition rules must stay active.
+        await dm.respond("I drink a healing potion and take cover.")
+        assert dm.narrative_state == NarrativeState.COMBAT
+        turn2_sys = llm.complete.call_args_list[1][0][0][0]["content"]
+        assert "## Rules: COMBAT" in turn2_sys
+        assert "## Rules: CONDITIONS" in turn2_sys
+
+        # Manual exit via /combat end restores exploration.
+        res = dm.set_combat_mode("end")
+        assert res["in_combat"] is False
+        assert dm.narrative_state == NarrativeState.EXPLORATION
+
+        await dm.respond("I look around the quiet room.")
+        turn3_sys = llm.complete.call_args_list[2][0][0][0]["content"]
+        assert "## Rules: COMBAT" not in turn3_sys
+
+    def test_set_combat_mode_variants_and_invalid(self):
+        llm = MagicMock()
+        llm.complete = MagicMock(return_value="ok")
+        dm = DungeonMaster(llm, _make_campaign(), _make_rules(), _make_memory())
+
+        assert dm.set_combat_mode("start") == {
+            "state": "combat",
+            "in_combat": True,
+            "changed": True,
+        }
+        assert dm.set_combat_mode("start")["changed"] is False
+        assert dm.set_combat_mode("toggle")["in_combat"] is False
+        assert dm.set_combat_mode("")["in_combat"] is True
+        assert dm.set_combat_mode("end")["in_combat"] is False
+
+        with pytest.raises(ValueError, match="/combat"):
+            dm.set_combat_mode("banana")
+

@@ -56,6 +56,8 @@
     <!-- Centre — chat -->
     <main id="chat-panel">
       <header id="chat-header" class="hidden">
+        <span id="mode-badge" class="status-badge">EXPLORATION</span>
+        <span id="active-character-badge" class="status-badge status-badge--char hidden"></span>
         <span id="memory-health-badge" class="status-badge status-badge--warn hidden" title="Memory or embedding server degraded">⚠ Memory degraded</span>
       </header>
       <div id="chat-log"></div>
@@ -65,6 +67,7 @@
           <button class="quick-btn" data-cmd="status"   title="Character status">⚔ Status</button>
           <button class="quick-btn" data-cmd="journal"  title="Knowledge graph">📜 Journal</button>
           <button class="quick-btn" data-cmd="scene"    title="Current scene / advance">🗺 Scene</button>
+          <button class="quick-btn" data-cmd="combat"   title="Toggle combat mode">🛡 Combat</button>
           <button class="quick-btn" data-cmd="roll"     title="Roll dice">🎲 Roll</button>
           <button class="quick-btn" data-cmd="rules"    title="Rules lookup">📖 Rules</button>
         </div>

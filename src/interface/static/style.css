@@ -263,6 +263,17 @@ select:focus { border-color: var(--border-glow); }
   color: var(--text-dim);
 }
 
+.status-badge--combat {
+  border-color: var(--red);
+  color: #ffb4b4;
+  background: #2f1419;
+}
+
+.status-badge--char {
+  border-color: var(--border-glow);
+  color: var(--text-heading);
+}
+
 .status-badge--warn {
   border-color: var(--gold-dim);
   color: var(--gold);

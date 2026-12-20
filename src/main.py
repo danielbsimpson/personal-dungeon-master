@@ -110,9 +110,19 @@ async def _run_session(
     model: Optional[str],
     reset: bool,
     voice: bool = False,
+    personality: Optional[str] = None,
 ) -> None:
     """Bootstrap and run a DM session with the given CLI overrides."""
     log = logging.getLogger(__name__)
+
+    # Validate --personality upfront so unknown names fail immediately.
+    cli_personality = None
+    if personality is not None:
+        try:
+            cli_personality = get_personality(personality)
+        except ValueError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            sys.exit(1)
 
     # Apply CLI overrides to settings before anything else uses them.
     if edition:
@@ -247,51 +257,55 @@ async def _run_session(
         log.warning("enrich_campaign failed: %s", exc, exc_info=True)
 
     # ------------------------------------------------------------------
-    # 7. Personality selection
+    # 7. Personality selection (skip picker if --personality was given)
     # ------------------------------------------------------------------
-    from rich.table import Table  # noqa: PLC0415
+    if cli_personality is not None:
+        selected_personality = cli_personality
+        log.info("Personality selected via CLI: '%s'", selected_personality.name)
+    else:
+        from rich.table import Table  # noqa: PLC0415
 
-    personality_table = Table(
-        title="Choose your Dungeon Master",
-        show_header=True,
-        header_style="bold cyan",
-        border_style="dim",
-        show_lines=False,
-    )
-    personality_table.add_column("#", style="bold cyan", width=3, justify="right")
-    personality_table.add_column("Name", style="bold white", no_wrap=True)
-    personality_table.add_column("Tone", style="dim", width=9)
-    personality_table.add_column("Verbosity", style="dim", width=10)
-    personality_table.add_column("Description", style="white", overflow="fold")
-    for i, p in enumerate(PERSONALITIES, start=1):
-        personality_table.add_row(
-            str(i), p.name, p.tone, p.verbosity, p.description
+        personality_table = Table(
+            title="Choose your Dungeon Master",
+            show_header=True,
+            header_style="bold cyan",
+            border_style="dim",
+            show_lines=False,
         )
-    console.print()
-    console.print(personality_table)
-    console.print()
+        personality_table.add_column("#", style="bold cyan", width=3, justify="right")
+        personality_table.add_column("Name", style="bold white", no_wrap=True)
+        personality_table.add_column("Tone", style="dim", width=9)
+        personality_table.add_column("Verbosity", style="dim", width=10)
+        personality_table.add_column("Description", style="white", overflow="fold")
+        for i, p in enumerate(PERSONALITIES, start=1):
+            personality_table.add_row(
+                str(i), p.name, p.tone, p.verbosity, p.description
+            )
+        console.print()
+        console.print(personality_table)
+        console.print()
 
-    selected_personality = DEFAULT_PERSONALITY
-    raw_choice = console.input(
-        f"[bold cyan]Choose a DM personality[/bold cyan] "
-        f"[dim](1–{len(PERSONALITIES)}, default = The Sage)[/dim]: "
-    ).strip()
-    if raw_choice:
-        if raw_choice.isdigit():
-            idx = int(raw_choice) - 1
-            if 0 <= idx < len(PERSONALITIES):
-                selected_personality = PERSONALITIES[idx]
+        selected_personality = DEFAULT_PERSONALITY
+        raw_choice = console.input(
+            f"[bold cyan]Choose a DM personality[/bold cyan] "
+            f"[dim](1–{len(PERSONALITIES)}, default = The Sage)[/dim]: "
+        ).strip()
+        if raw_choice:
+            if raw_choice.isdigit():
+                idx = int(raw_choice) - 1
+                if 0 <= idx < len(PERSONALITIES):
+                    selected_personality = PERSONALITIES[idx]
+                else:
+                    console.print(
+                        f"[yellow]Invalid choice '{raw_choice}' — using The Sage.[/yellow]"
+                    )
             else:
-                console.print(
-                    f"[yellow]Invalid choice '{raw_choice}' — using The Sage.[/yellow]"
-                )
-        else:
-            try:
-                selected_personality = get_personality(raw_choice)
-            except ValueError:
-                console.print(
-                    f"[yellow]Unknown personality '{raw_choice}' — using The Sage.[/yellow]"
-                )
+                try:
+                    selected_personality = get_personality(raw_choice)
+                except ValueError:
+                    console.print(
+                        f"[yellow]Unknown personality '{raw_choice}' — using The Sage.[/yellow]"
+                    )
     console.print(
         f"[dim]Playing with:[/dim] [bold white]{selected_personality.name}[/bold white]  "
         f"[dim]{selected_personality.description}[/dim]"
@@ -398,6 +412,12 @@ def run(
         help="Override DM_MODEL (e.g. 'llama3.1:8b').",
         metavar="MODEL",
     ),
+    personality: Optional[str] = typer.Option(
+        None,
+        "--personality",
+        help="Skip the personality picker and launch with the named DM persona.",
+        metavar="NAME",
+    ),
     reset: bool = typer.Option(
         False,
         "--reset",
@@ -436,7 +456,9 @@ def run(
         return
 
     try:
-        asyncio.run(_run_session(campaign, edition, provider, model, reset, voice))
+        asyncio.run(
+            _run_session(campaign, edition, provider, model, reset, voice, personality)
+        )
     except KeyboardInterrupt:
         pass
 

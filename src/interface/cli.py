@@ -42,7 +42,7 @@ from src.dm.dungeon_master import DungeonMaster
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import PERSONALITIES, get_personality
 from src.rules.loader import RulesReference
-from src.rules.reference import search_rules
+from src.rules.reference import NarrativeState, search_rules
 
 console = Console()
 
@@ -61,6 +61,7 @@ _COMMANDS: dict[str, str] = {
     "/status": "Show character stats and inventory",
     "/party": "List party members or switch active  e.g. /party Aldric  /party 2",
     "/scene [next|<n>]": "Show current scene or advance to the next/numbered scene",
+    "/combat [start|end|toggle]": "Enter, exit, or toggle combat mode",
     "/save": "Explicitly save the session state",
     "/reset": "Wipe the session window (graph preserved)",
     "/fullreset": "Wipe session window AND knowledge graph (restart campaign)",
@@ -578,6 +579,40 @@ def _cmd_party(dm: DungeonMaster, characters: list[Character], selector: str = "
     console.print()
 
 
+def _cmd_combat(dm: DungeonMaster, arg: str = "") -> None:
+    """Enter, exit, or toggle combat mode via ``/combat``."""
+    try:
+        result = dm.set_combat_mode(arg)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+
+    if result["in_combat"]:
+        console.print(
+            "[bold red][COMBAT][/bold red] Combat mode active. "
+            "[dim]Combat and condition rules stay loaded until combat ends (/combat end).[/dim]"
+        )
+    else:
+        console.print("[green]Combat mode ended.[/green] [dim]Returned to exploration mode.[/dim]")
+
+
+def format_player_prompt(dm: DungeonMaster) -> str:
+    """Format the CLI input prompt with the current mode badge and active character."""
+    state = dm.narrative_state
+    if state == NarrativeState.COMBAT:
+        badge = "[bold red][COMBAT][/bold red]"
+    elif state == NarrativeState.SOCIAL:
+        badge = "[bold magenta][SOCIAL][/bold magenta]"
+    elif state == NarrativeState.REST:
+        badge = "[bold blue][REST][/bold blue]"
+    else:
+        badge = "[dim][EXPLORATION][/dim]"
+
+    characters = dm.campaign.characters
+    actor = dm.active_character.name if len(characters) > 1 else "You"
+    return f"{badge} [bold cyan]{actor}[/bold cyan]"
+
+
 def _cmd_scene(dm: DungeonMaster, arg: str = "") -> None:
     """Display the current scene or advance scenes via ``/scene``."""
     try:
@@ -827,7 +862,7 @@ async def run_session(
         while True:
             _print_memory_warnings(memory)
             console.print()
-            raw = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
+            raw = Prompt.ask(format_player_prompt(dm)).strip()
 
             if not raw:
                 continue
@@ -861,6 +896,14 @@ async def run_session(
 
             if lower.startswith("/scene "):
                 _cmd_scene(dm, raw[7:].strip())
+                continue
+
+            if lower == "/combat":
+                _cmd_combat(dm)
+                continue
+
+            if lower.startswith("/combat "):
+                _cmd_combat(dm, raw[8:].strip())
                 continue
 
             if lower == "/journal":

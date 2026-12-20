@@ -18,7 +18,8 @@ it is passed separately as the ``messages`` list in the LLM call.
 
 Public API
 ----------
-detect_narrative_state(text) -> NarrativeState
+detect_narrative_state(text, current_state=None) -> NarrativeState
+detect_dm_state_transition(dm_text, current_state) -> NarrativeState
 build_system_prompt(campaign, rules, memory, state, current_text, token_budget,
                     personality, llm_fn) -> str
 """
@@ -65,6 +66,16 @@ _COMBAT_KEYWORDS: frozenset[str] = frozenset({
     "charge", "retreat", "flanking",
 })
 
+_COMBAT_END_KEYWORDS: frozenset[str] = frozenset({
+    "combat ends", "combat is over", "combat concludes",
+    "battle is over", "battle ends", "fight is over", "fight ends",
+    "encounter is over", "encounter ends", "out of combat",
+    "end combat", "exit combat", "leave combat", "initiative ends",
+    "all enemies are defeated", "enemies are defeated", "foes are defeated",
+    "last enemy falls", "the threat is over", "victory is yours",
+    "sheathe your weapon", "sheathe my weapon",
+})
+
 _REST_KEYWORDS: frozenset[str] = frozenset({
     "long rest", "short rest", "take a rest", "make camp", "set up camp",
     "sleep", "we rest", "i rest",
@@ -76,24 +87,75 @@ _SOCIAL_KEYWORDS: frozenset[str] = frozenset({
 })
 
 
-def detect_narrative_state(text: str) -> NarrativeState:
+def detect_narrative_state(
+    text: str,
+    current_state: NarrativeState | None = None,
+) -> NarrativeState:
     """
-    Infer the current :class:`~src.rules.reference.NarrativeState` from the
-    most recent turn text (player input or DM response).
+    Infer the current :class:`~src.rules.reference.NarrativeState` from player
+    input.
 
-    Uses lightweight keyword matching — the DM agent may override this at any
-    time by passing an explicit *state* to :func:`build_system_prompt`.
+    When *current_state* is :attr:`NarrativeState.COMBAT`, combat remains
+    sticky across turns whose text contains no combat keywords until combat
+    explicitly ends (via a combat-end phrase or rest keywords).
 
     Priority: COMBAT > REST > SOCIAL > EXPLORATION.
     """
     lower = text.lower()
-    if any(kw in lower for kw in _COMBAT_KEYWORDS):
+    ends_combat = any(kw in lower for kw in _COMBAT_END_KEYWORDS)
+    is_rest = any(kw in lower for kw in _REST_KEYWORDS)
+    is_social = any(kw in lower for kw in _SOCIAL_KEYWORDS)
+    is_combat = (not ends_combat) and any(kw in lower for kw in _COMBAT_KEYWORDS)
+
+    if current_state == NarrativeState.COMBAT:
+        if is_rest:
+            return NarrativeState.REST
+        if ends_combat:
+            return NarrativeState.SOCIAL if is_social else NarrativeState.EXPLORATION
         return NarrativeState.COMBAT
-    if any(kw in lower for kw in _REST_KEYWORDS):
+
+    if is_combat:
+        return NarrativeState.COMBAT
+    if is_rest:
         return NarrativeState.REST
-    if any(kw in lower for kw in _SOCIAL_KEYWORDS):
+    if is_social:
         return NarrativeState.SOCIAL
     return NarrativeState.EXPLORATION
+
+
+def detect_dm_state_transition(
+    dm_text: str,
+    current_state: NarrativeState,
+) -> NarrativeState:
+    """
+    Evaluate a DM response for narrative-state transitions.
+
+    Unlike player-input detection, neutral DM prose preserves *current_state*
+    so ongoing combat, social, or rest scenes are not accidentally reset.
+    """
+    if not dm_text.strip():
+        return current_state
+
+    lower = dm_text.lower()
+    ends_combat = any(kw in lower for kw in _COMBAT_END_KEYWORDS)
+    is_rest = any(kw in lower for kw in _REST_KEYWORDS)
+    is_social = any(kw in lower for kw in _SOCIAL_KEYWORDS)
+    is_combat = (not ends_combat) and any(kw in lower for kw in _COMBAT_KEYWORDS)
+
+    if current_state == NarrativeState.COMBAT:
+        if is_rest:
+            return NarrativeState.REST
+        if ends_combat:
+            return NarrativeState.SOCIAL if is_social else NarrativeState.EXPLORATION
+        return NarrativeState.COMBAT
+
+    if is_combat:
+        return NarrativeState.COMBAT
+    if is_rest:
+        return NarrativeState.REST
+    if is_social:
+        return NarrativeState.SOCIAL
+    return current_state
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -28,7 +28,11 @@ from src.campaign.parser import Character, ParsedCampaign
 from src.config import Settings
 from src.config import settings as _default_settings
 from src.dice.roller import parse_roll_tags, placeholder_rolls, roll, substitute_rolls
-from src.dm.context_builder import build_system_prompt, detect_narrative_state
+from src.dm.context_builder import (
+    build_system_prompt,
+    detect_dm_state_transition,
+    detect_narrative_state,
+)
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DEFAULT_PERSONALITY, DMPersonality
 from src.llm.base import LLMProvider
@@ -202,6 +206,7 @@ class DungeonMaster:
         )
         self._turn += 1
         await self._memory.record_turn("(campaign start)", response, self._turn)
+        self._state = detect_dm_state_transition(response, self._state)
         return response
 
     async def respond(self, player_input: str, speaker: str | None = None) -> str:
@@ -259,7 +264,7 @@ class DungeonMaster:
             found in the response.
         """
         await self._flush_memory()
-        self._state = detect_narrative_state(player_input)
+        self._state = detect_narrative_state(player_input, current_state=self._state)
 
         system_prompt = await build_system_prompt(
             campaign=self._campaign,
@@ -321,6 +326,7 @@ class DungeonMaster:
         self._turn += 1
         await self._memory.record_turn(player_input, first_response, self._turn, speaker)
         self._maybe_advance_progress(first_response)
+        self._state = detect_dm_state_transition(first_response, self._state)
         self._maybe_schedule_raptor_rebuild()
 
     async def respond_with_rolls(
@@ -376,6 +382,7 @@ class DungeonMaster:
         self._turn += 1
         await self._memory.record_turn(player_input, recorded_response, self._turn, speaker)
         self._maybe_advance_progress(dm_response)
+        self._state = detect_dm_state_transition(dm_response, self._state)
         self._maybe_schedule_raptor_rebuild()
 
         return dm_response
@@ -611,6 +618,49 @@ class DungeonMaster:
         return self._last_roll_results
 
     @property
+    def narrative_state(self) -> NarrativeState:
+        """The currently active :class:`~src.rules.reference.NarrativeState`."""
+        return self._state
+
+    @property
+    def in_combat(self) -> bool:
+        """True when the session is currently in ``COMBAT`` mode."""
+        return self._state == NarrativeState.COMBAT
+
+    def set_combat_mode(self, action: str | None = None) -> dict:
+        """Enter, exit, or toggle combat mode explicitly via ``/combat``.
+
+        Parameters
+        ----------
+        action:
+            ``""`` / ``None`` / ``"toggle"`` to flip between combat and
+            exploration; ``"start"`` (``"on"`` / ``"enter"``) to enter combat;
+            ``"end"`` (``"off"`` / ``"stop"`` / ``"exit"``) to leave combat.
+        """
+        raw = (action or "").strip().lower()
+        previous = self._state
+
+        if raw in ("", "toggle"):
+            target = (
+                NarrativeState.EXPLORATION
+                if self._state == NarrativeState.COMBAT
+                else NarrativeState.COMBAT
+            )
+        elif raw in ("start", "on", "enter"):
+            target = NarrativeState.COMBAT
+        elif raw in ("end", "off", "stop", "exit"):
+            target = NarrativeState.EXPLORATION
+        else:
+            raise ValueError("Usage: /combat [start|end|toggle]")
+
+        self._state = target
+        return {
+            "state": self._state.value,
+            "in_combat": self._state == NarrativeState.COMBAT,
+            "changed": self._state != previous,
+        }
+
+    @property
     def personality(self) -> DMPersonality:
         """The currently active :class:`~src.dm.personality.DMPersonality`."""
         return self._personality
@@ -746,7 +796,7 @@ class DungeonMaster:
             Incremental text chunks of the DM's narration.
         """
         await self._flush_memory()
-        self._state = detect_narrative_state(player_input)
+        self._state = detect_narrative_state(player_input, current_state=self._state)
 
         system_prompt = await build_system_prompt(
             campaign=self._campaign,
@@ -812,3 +862,4 @@ class DungeonMaster:
             self._turn += 1
             await self._memory.record_turn(player_input, full_response, self._turn, speaker)
             self._maybe_advance_progress(full_response)
+            self._state = detect_dm_state_transition(full_response, self._state)

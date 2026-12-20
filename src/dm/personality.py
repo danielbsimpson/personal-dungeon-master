@@ -211,8 +211,9 @@ PERSONALITIES: list[DMPersonality] = [
 # The default personality used when the player skips the selection menu.
 DEFAULT_PERSONALITY: DMPersonality = PERSONALITIES[0]  # The Sage
 
-# Fast lookup map: lowercase name → personality
+# Fast lookup maps: lowercase name / kebab-case slug → personality
 _BY_NAME: dict[str, DMPersonality] = {p.name.lower(): p for p in PERSONALITIES}
+_BY_SLUG: dict[str, DMPersonality] = {p.slug: p for p in PERSONALITIES}
 
 
 # ---------------------------------------------------------------------------
@@ -222,12 +223,13 @@ _BY_NAME: dict[str, DMPersonality] = {p.name.lower(): p for p in PERSONALITIES}
 
 def get_personality(name: str) -> DMPersonality:
     """
-    Look up a :class:`DMPersonality` by name (case-insensitive).
+    Look up a :class:`DMPersonality` by name or slug (case-insensitive).
 
     Parameters
     ----------
     name:
-        The personality name, e.g. ``"The Bard"`` or ``"the bard"``.
+        The personality name or slug, e.g. ``"The Bard"``, ``"the bard"``,
+        or ``"the-bard"``.
 
     Returns
     -------
@@ -239,7 +241,8 @@ def get_personality(name: str) -> DMPersonality:
         If *name* does not match any known personality.  The error message
         lists all valid names so the user can correct the input.
     """
-    result = _BY_NAME.get(name.strip().lower())
+    key = name.strip().lower()
+    result = _BY_NAME.get(key) or _BY_SLUG.get(key)
     if result is None:
         valid = ", ".join(f'"{p.name}"' for p in PERSONALITIES)
         raise ValueError(

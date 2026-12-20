@@ -457,3 +457,79 @@ def test_websocket_emits_memory_status_when_degraded():
                 assert "Graph memory ingestion failed" in status["warnings"][0]
     finally:
         _sessions.pop(sid, None)
+
+
+def test_command_combat_start_end_toggle_and_invalid(session_client):
+    client, sid = session_client
+    from src.interface.web import _sessions
+
+    dm = _sessions[sid].dm
+    dm.set_combat_mode.side_effect = [
+        {"state": "combat", "in_combat": True, "changed": True},
+        {"state": "exploration", "in_combat": False, "changed": True},
+        {"state": "combat", "in_combat": True, "changed": True},
+        ValueError("Usage: /combat [start|end|toggle]"),
+    ]
+
+    r_start = client.post(f"/session/{sid}/command", json={"command": "combat", "combat": "start"})
+    assert r_start.status_code == 200
+    assert r_start.json()["data"]["in_combat"] is True
+
+    r_end = client.post(f"/session/{sid}/command", json={"command": "combat", "combat": "end"})
+    assert r_end.status_code == 200
+    assert r_end.json()["data"]["in_combat"] is False
+
+    r_toggle = client.post(f"/session/{sid}/command", json={"command": "combat", "combat": "toggle"})
+    assert r_toggle.status_code == 200
+    assert r_toggle.json()["data"]["in_combat"] is True
+
+    r_bad = client.post(f"/session/{sid}/command", json={"command": "combat", "combat": "nope"})
+    assert r_bad.status_code == 400
+
+
+def test_start_session_includes_state_and_active_character(client):
+    from pathlib import Path
+
+    from src.campaign.loader import Campaign
+    from src.rules.reference import NarrativeState
+
+    mock_campaign_meta = Campaign(
+        name="example-campaign",
+        path=Path("/fake"),
+        readme_path=Path("/fake/README.md"),
+        character_path=Path("/fake/character.md"),
+        creature_path=Path("/fake/creature.md"),
+        book_path=Path("/fake/example-campaign.txt"),
+    )
+    mock_parsed = MagicMock()
+    mock_parsed.characters = [_mock_character()]
+    mock_memory = MagicMock()
+    mock_memory.load = AsyncMock()
+    mock_memory.embed = AsyncMock(return_value=[[0.1] * 768])
+    mock_memory.is_degraded = False
+    mock_memory.health_issues = {}
+
+    mock_dm = MagicMock()
+    mock_dm.narrative_state = NarrativeState.EXPLORATION
+    mock_dm.in_combat = False
+    mock_dm.active_character = _mock_character()
+
+    with (
+        patch("src.interface.web.load_campaigns", return_value=[mock_campaign_meta]),
+        patch("src.interface.web.parse_campaign", return_value=mock_parsed),
+        patch("src.interface.web.load_rules", return_value=MagicMock()),
+        patch("src.interface.web.create_provider", return_value=MagicMock()),
+        patch("src.interface.web.MemoryManager", return_value=mock_memory),
+        patch("src.interface.web.enrich_campaign", new_callable=AsyncMock),
+        patch("src.interface.web.DungeonMaster", return_value=mock_dm),
+    ):
+        resp = client.post(
+            "/session/start",
+            json={"campaign": "example-campaign", "personality": "The Sage"},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["narrative_state"] == "exploration"
+    assert data["in_combat"] is False
+    assert data["active_character"] == "Aldric"
