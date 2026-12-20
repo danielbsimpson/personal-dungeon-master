@@ -32,6 +32,12 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 from src.campaign.compressor import compress
 from src.campaign.parser import AbilityScores, Character, Creature, ParsedCampaign
 from src.campaign.segment_extractor import extract_segments
+from src.dm.memory.character_state import (
+    CharacterLiveState,
+    CharacterStateStore,
+    effective_inventory,
+    format_slot_summary,
+)
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DMPersonality
 from src.dm.retrieval_config import RetrievalConfig, get_retrieval_config
@@ -230,11 +236,21 @@ def _format_named_bullets(items: list[dict[str, str]]) -> list[str]:
     return lines
 
 
-def _format_character(char: Character) -> str:
+def _format_character(
+    char: Character,
+    live_state: CharacterLiveState | None = None,
+) -> str:
     """Format a :class:`Character` into a concise, mechanically complete prompt block."""
     class_line = char.character_class
     if char.subclass:
         class_line += f" ({char.subclass})"
+
+    if live_state is not None:
+        temp_part = f" (+{live_state.temp_hp} temp)" if live_state.temp_hp > 0 else ""
+        hp_display = f"{live_state.current_hp}/{live_state.max_hp}{temp_part}"
+    else:
+        hp_display = str(char.hit_points)
+
     lines = [
         f"**{char.name}** — {class_line}, Level {char.level}",
         (
@@ -242,13 +258,15 @@ def _format_character(char: Character) -> str:
             f"|  Alignment: {char.alignment or '—'}"
         ),
         (
-            f"HP: {char.hit_points}  |  AC: {char.armor_class}  "
+            f"HP: {hp_display}  |  AC: {char.armor_class}  "
             f"|  Speed: {char.speed} ft  |  Proficiency: +{char.proficiency_bonus}  "
             f"|  Passive Perception: {char.passive_perception}"
         ),
         "",
         _format_ability_scores(char.ability_scores),
     ]
+    if live_state is not None and live_state.conditions:
+        lines.append("**Active Conditions:** " + ", ".join(live_state.conditions))
     if char.saving_throws:
         saves = ", ".join(f"{name} {bonus:+d}" for name, bonus in char.saving_throws.items())
         lines.append(f"**Saving Throws:** {saves}")
@@ -265,7 +283,12 @@ def _format_character(char: Character) -> str:
         spell_header_parts.append(f"Spell Attack {char.spell_attack_bonus:+d}")
     if spell_header_parts:
         lines.append("**Spellcasting:** " + " | ".join(spell_header_parts))
-    if char.spell_slots:
+    if live_state is not None and (live_state.max_spell_slots or live_state.spell_slots):
+        lines.append(
+            "**Spell Slots:** "
+            + format_slot_summary(live_state.spell_slots, live_state.max_spell_slots)
+        )
+    elif char.spell_slots:
         slots = ", ".join(f"{lvl}: {count}" for lvl, count in char.spell_slots.items())
         lines.append(f"**Spell Slots:** {slots}")
     if char.cantrips:
@@ -273,15 +296,24 @@ def _format_character(char: Character) -> str:
     if char.spells_prepared:
         lines.append("**Spells Prepared:** " + ", ".join(char.spells_prepared))
 
-    if char.equipment:
+    if live_state is not None:
+        lines.append(f"**Gold:** {live_state.gold} gp")
+        equipment_entries = effective_inventory(char, live_state)
+    else:
+        equipment_entries = char.equipment
+
+    if equipment_entries:
         eq_parts: list[str] = []
-        for e in char.equipment:
+        for e in equipment_entries:
             item = e.get("item", "")
             notes = e.get("notes", "").strip()
             if item:
                 eq_parts.append(f"{item} ({notes})" if notes else item)
         if eq_parts:
             lines.append("**Equipment:** " + ", ".join(eq_parts))
+
+    if live_state is not None and live_state.notes:
+        lines.append("**Notes:** " + " | ".join(live_state.notes))
 
     if char.features:
         lines.append("**Features:**")
@@ -290,12 +322,18 @@ def _format_character(char: Character) -> str:
     return "\n".join(lines)
 
 
-def _format_party(characters: list[Character]) -> str:
+def _format_party(
+    characters: list[Character],
+    character_states: dict[str, CharacterLiveState] | None = None,
+) -> str:
     """Format one or more party members into a single block for the system prompt."""
+    states = character_states or {}
     if len(characters) == 1:
-        return _format_character(characters[0])
+        char = characters[0]
+        return _format_character(char, states.get(char.name))
     return "\n\n".join(
-        f"### Party Member {i} of {len(characters)}\n{_format_character(char)}"
+        f"### Party Member {i} of {len(characters)}\n"
+        f"{_format_character(char, states.get(char.name))}"
         for i, char in enumerate(characters, start=1)
     )
 
@@ -375,6 +413,7 @@ async def build_system_prompt(
     token_budget: int = _DEFAULT_TOKEN_BUDGET,
     personality: DMPersonality | None = None,
     llm_fn: Callable[[str], Awaitable[str]] | None = None,
+    character_states: dict[str, CharacterLiveState] | None = None,
 ) -> str:
     """
     Assemble the full system prompt for a DM turn.
@@ -428,8 +467,17 @@ async def build_system_prompt(
     # 3. Campaign summary
     summary_section = f"## CAMPAIGN SUMMARY\n\n{campaign.summary.strip()}"
 
-    # 4. Character sheet(s)
-    char_section = f"## PARTY\n\n{_format_party(campaign.characters)}"
+    # 4. Character sheet(s) + live state overlay
+    resolved_states = character_states
+    if resolved_states is None:
+        raw_store = getattr(memory, "character_state", None)
+        if isinstance(raw_store, CharacterStateStore):
+            resolved_states = {
+                char.name: raw_store.ensure(char)
+                for char in campaign.characters
+                if isinstance(char, Character)
+            }
+    char_section = f"## PARTY\n\n{_format_party(campaign.characters, resolved_states)}"
 
     # 5. Creature reference
     creatures_section = (

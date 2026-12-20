@@ -388,6 +388,14 @@ function sendMessage() {
     playerInput.value = '';
     return;
   }
+  const stateCmdMatch = text.match(/^\/(hp|slot|condition|rest|loot)(?:\s+(.*))?$/i);
+  if (stateCmdMatch) {
+    const cmd = stateCmdMatch[1].toLowerCase();
+    const arg = (stateCmdMatch[2] || '').trim();
+    runCommand({ command: cmd, [cmd]: arg });
+    playerInput.value = '';
+    return;
+  }
   appendPlayerMessage(text);
   sendWs({ type: 'message', content: text });
   playerInput.value = '';
@@ -476,6 +484,8 @@ function renderCommandResult(data) {
   } else if (data.command === 'party') {
     updateSessionHeader({ active_character: data.data.active_character });
     addSystemMsg(`Active character: ${data.data.active_character}`);
+  } else if (['hp', 'slot', 'condition', 'rest', 'loot'].includes(data.command)) {
+    addSystemMsg(data.data.message);
   }
 }
 
@@ -505,6 +515,30 @@ function appendSceneCard(info) {
 
 function appendStatusCard(char) {
   const s = char.ability_scores;
+  const maxHp = char.max_hit_points != null ? char.max_hit_points : char.hit_points;
+  const tempPart = char.temp_hp > 0 ? ` (+${char.temp_hp} temp)` : '';
+  const hpDisplay = char.max_hit_points != null
+    ? `${char.hit_points}/${maxHp}${tempPart}`
+    : `${char.hit_points}`;
+  const slotEntries = char.max_spell_slots || char.spell_slots || {};
+  const slotKeys = Object.keys(slotEntries);
+  const slotRow = slotKeys.length > 0
+    ? `<tr><th>Slots</th><td class="stat-val" colspan="3">${slotKeys.map(k => {
+        const cur = (char.spell_slots && char.spell_slots[k] != null) ? char.spell_slots[k] : 0;
+        const mx = (char.max_spell_slots && char.max_spell_slots[k] != null) ? char.max_spell_slots[k] : cur;
+        return `${k}: ${cur}/${mx}`;
+      }).join(', ')}</td></tr>`
+    : '';
+  const condRow = Array.isArray(char.conditions)
+    ? `<tr><th>Conditions</th><td class="stat-val">${char.conditions.length ? char.conditions.join(', ') : 'None'}</td>
+           <th>Gold</th><td class="stat-val">${char.gold != null ? char.gold : 0} gp</td></tr>`
+    : '';
+  const items = Array.isArray(char.inventory) && char.inventory.length
+    ? char.inventory
+    : (Array.isArray(char.equipment) ? char.equipment.map(e => e.item || e.name || '').filter(Boolean) : []);
+  const invBlock = items.length
+    ? `<div style="margin-top:.5rem;font-size:.85rem;color:var(--text-dim)"><strong>Inventory:</strong> ${items.join(', ')}</div>`
+    : '';
   const div = document.createElement('div');
   div.className = 'info-card';
   div.innerHTML = `
@@ -512,10 +546,12 @@ function appendStatusCard(char) {
     <table>
       <tr><th>Race</th><td class="stat-val">${char.race}</td>
           <th>Class</th><td class="stat-val">${char.character_class}${char.subclass ? ' (' + char.subclass + ')' : ''} ${char.level}</td></tr>
-      <tr><th>HP</th><td class="stat-val">${char.hit_points}</td>
+      <tr><th>HP</th><td class="stat-val">${hpDisplay}</td>
           <th>AC</th><td class="stat-val">${char.armor_class}</td></tr>
       <tr><th>Speed</th><td class="stat-val">${char.speed} ft</td>
           <th>Prof</th><td class="stat-val">+${char.proficiency_bonus}</td></tr>
+      ${slotRow}
+      ${condRow}
     </table>
     <div style="margin-top:.5rem;display:flex;gap:.6rem;flex-wrap:wrap">
       ${['STR','DEX','CON','INT','WIS','CHA'].map((ab, i) => {
@@ -526,6 +562,7 @@ function appendStatusCard(char) {
         </div>`;
       }).join('')}
     </div>
+    ${invBlock}
   `;
   chatLog.appendChild(div);
   scrollToBottom();

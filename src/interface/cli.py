@@ -39,6 +39,11 @@ from src.campaign.parser import Character, ParsedCampaign
 from src.dice.die import RollRequest, RollResult
 from src.dice.roller import parse_player_expression, roll
 from src.dm.dungeon_master import DungeonMaster
+from src.dm.memory.character_state import (
+    CharacterLiveState,
+    effective_inventory,
+    format_slot_summary,
+)
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import PERSONALITIES, get_personality
 from src.rules.loader import RulesReference
@@ -58,7 +63,12 @@ _COMMANDS: dict[str, str] = {
     "/help": "List available commands",
     "/quit | /exit": "Save and exit gracefully",
     "/journal": "Show knowledge graph entities and relationships",
-    "/status": "Show character stats and inventory",
+    "/status": "Show character stats, live HP/slots/conditions, and inventory",
+    "/hp <+N|-N|N|temp N>": "Adjust active character HP or temporary HP",
+    "/slot <lvl> [use|restore|+N|-N]": "Spend or restore a spell slot",
+    "/condition <add|remove> <name>": "Add or remove an active condition",
+    "/rest <short|long> [hp]": "Take a short or long rest",
+    "/loot <add|remove> <item|N gp>": "Add or remove gold or inventory items",
     "/party": "List party members or switch active  e.g. /party Aldric  /party 2",
     "/scene [next|<n>]": "Show current scene or advance to the next/numbered scene",
     "/combat [start|end|toggle]": "Enter, exit, or toggle combat mode",
@@ -431,7 +441,12 @@ def _cmd_help() -> None:
     console.print()
 
 
-def _render_character_status(character: Character, *, active: bool = False) -> None:
+def _render_character_status(
+    character: Character,
+    *,
+    active: bool = False,
+    live_state: Optional[CharacterLiveState] = None,
+) -> None:
     # Ability scores table
     scores = character.ability_scores
     score_table = Table(box=box.MINIMAL_DOUBLE_HEAD, show_header=True, header_style="bold")
@@ -446,21 +461,44 @@ def _render_character_status(character: Character, *, active: bool = False) -> N
         str(scores.charisma),
     )
 
+    if live_state is not None:
+        temp_part = f" (+{live_state.temp_hp} temp)" if live_state.temp_hp > 0 else ""
+        hp_text = f"{live_state.current_hp}/{live_state.max_hp}{temp_part}"
+        equipment_entries = effective_inventory(character, live_state)
+    else:
+        hp_text = str(character.hit_points)
+        equipment_entries = character.equipment
+
     # Main stats
-    stats_text = (
+    stats_lines = [
         f"[bold]{character.name}[/bold]  "
         f"[dim]{character.race} {character.character_class}"
         + (f" ({character.subclass})" if character.subclass else "")
-        + f" — Level {character.level}[/dim]\n\n"
-        f"[green]HP[/green] {character.hit_points}  "
+        + f" — Level {character.level}[/dim]",
+        "",
+        f"[green]HP[/green] {hp_text}  "
         f"[blue]AC[/blue] {character.armor_class}  "
         f"[yellow]Speed[/yellow] {character.speed} ft  "
         f"[magenta]Proficiency[/magenta] +{character.proficiency_bonus}  "
-        f"[dim]Passive Perception[/dim] {character.passive_perception}"
-    )
+        f"[dim]Passive Perception[/dim] {character.passive_perception}",
+    ]
+    if live_state is not None and (live_state.max_spell_slots or live_state.spell_slots):
+        slots_str = format_slot_summary(
+            live_state.spell_slots, live_state.max_spell_slots, colon=False
+        )
+        stats_lines.append(f"[cyan]Spell Slots[/cyan] {slots_str}")
+    elif character.spell_slots:
+        slots_str = ", ".join(f"{k} {v}" for k, v in character.spell_slots.items())
+        stats_lines.append(f"[cyan]Spell Slots[/cyan] {slots_str}")
+    if live_state is not None:
+        cond_str = ", ".join(live_state.conditions) if live_state.conditions else "None"
+        stats_lines.append(f"[red]Conditions[/red] {cond_str}  [gold1]Gold[/gold1] {live_state.gold} gp")
+        if live_state.notes:
+            stats_lines.append(f"[dim]Notes:[/dim] {' | '.join(live_state.notes)}")
+    stats_text = "\n".join(stats_lines)
 
     equipment_lines = []
-    for item in character.equipment[:10]:
+    for item in equipment_entries:
         name = item.get("item") or item.get("name") or next(iter(item.values()), "?")
         equipment_lines.append(f"• {name}")
     equip_text = "\n".join(equipment_lines) if equipment_lines else "[dim]None[/dim]"
@@ -492,11 +530,54 @@ def _render_character_status(character: Character, *, active: bool = False) -> N
     console.print()
 
 
-def _cmd_status(characters: list[Character], active_index: int = 0) -> None:
+def _cmd_status(
+    characters: list[Character],
+    active_index: int = 0,
+    live_states: Optional[dict[str, CharacterLiveState]] = None,
+) -> None:
     party = characters if isinstance(characters, list) else [characters]
+    states = live_states or {}
     multi = len(party) > 1
     for i, character in enumerate(party):
-        _render_character_status(character, active=multi and i == active_index)
+        _render_character_status(
+            character,
+            active=multi and i == active_index,
+            live_state=states.get(character.name),
+        )
+
+
+def _run_state_cmd(action_fn, arg: str) -> None:
+    try:
+        result = action_fn(arg)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+    console.print(f"[green]{result['message']}[/green]")
+
+
+def _cmd_hp(dm: DungeonMaster, arg: str = "") -> None:
+    """Update the active character's HP or temporary HP."""
+    _run_state_cmd(dm.update_hp, arg)
+
+
+def _cmd_slot(dm: DungeonMaster, arg: str = "") -> None:
+    """Spend or restore a spell slot for the active character."""
+    _run_state_cmd(dm.update_spell_slot, arg)
+
+
+def _cmd_condition(dm: DungeonMaster, arg: str = "") -> None:
+    """Add or remove a condition on the active character."""
+    _run_state_cmd(dm.update_condition, arg)
+
+
+def _cmd_rest(dm: DungeonMaster, arg: str = "") -> None:
+    """Take a short or long rest for the active character."""
+    _run_state_cmd(dm.take_rest, arg)
+
+
+def _cmd_loot(dm: DungeonMaster, arg: str = "") -> None:
+    """Add or remove gold or inventory items for the active character."""
+    _run_state_cmd(dm.update_loot, arg)
 
 
 # Matches a leading ``Name: action`` speaker attribution.
@@ -869,7 +950,27 @@ async def run_session(
                 continue
 
             if lower == "/status":
-                _cmd_status(characters, dm.active_character_index)
+                _cmd_status(characters, dm.active_character_index, dm.party_live_states())
+                continue
+
+            if lower == "/hp" or lower.startswith("/hp "):
+                _cmd_hp(dm, raw[3:].strip())
+                continue
+
+            if lower == "/slot" or lower.startswith("/slot "):
+                _cmd_slot(dm, raw[5:].strip())
+                continue
+
+            if lower == "/condition" or lower.startswith("/condition "):
+                _cmd_condition(dm, raw[10:].strip())
+                continue
+
+            if lower == "/rest" or lower.startswith("/rest "):
+                _cmd_rest(dm, raw[5:].strip())
+                continue
+
+            if lower == "/loot" or lower.startswith("/loot "):
+                _cmd_loot(dm, raw[5:].strip())
                 continue
 
             if lower == "/party":

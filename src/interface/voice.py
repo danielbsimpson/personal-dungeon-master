@@ -508,7 +508,22 @@ async def run_voice_session(
                 cli._cmd_help()
                 continue
             if lower == "/status":
-                cli._cmd_status(characters, dm.active_character_index)
+                cli._cmd_status(characters, dm.active_character_index, dm.party_live_states())
+                continue
+            if lower == "/hp" or lower.startswith("/hp "):
+                cli._cmd_hp(dm, raw[3:].strip())
+                continue
+            if lower == "/slot" or lower.startswith("/slot "):
+                cli._cmd_slot(dm, raw[5:].strip())
+                continue
+            if lower == "/condition" or lower.startswith("/condition "):
+                cli._cmd_condition(dm, raw[10:].strip())
+                continue
+            if lower == "/rest" or lower.startswith("/rest "):
+                cli._cmd_rest(dm, raw[5:].strip())
+                continue
+            if lower == "/loot" or lower.startswith("/loot "):
+                cli._cmd_loot(dm, raw[5:].strip())
                 continue
             if lower == "/journal":
                 with console.status("[magenta]Querying knowledge graph…[/magenta]", spinner="dots"):

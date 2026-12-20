@@ -34,6 +34,7 @@ from typing import Any, Awaitable, Callable, Optional
 from src.config import Settings
 from src.config import settings as _default_settings
 
+from .character_state import CharacterStateStore
 from .graphiti_factory import build_graphiti_clients
 from .graphiti_store import GraphitiStore
 from .memo_rag import MemoRAGStore
@@ -56,6 +57,7 @@ class MemoryManager:
         self._memory_dir = memory_dir
         self._graph: Optional[GraphitiStore] = None
         self._session: Optional[SessionStore] = None
+        self._character_state: Optional[CharacterStateStore] = None
         self._progress: int = 0
         self._campaign_name: str = ""
         self._embedder: Optional[Any] = None  # OpenAIEmbedder, set in load()
@@ -181,6 +183,10 @@ class MemoryManager:
             campaign_path, window=self._settings.session_window
         )
         self._session.load()
+
+        # Live character state overlay (never mutates character.md)
+        self._character_state = CharacterStateStore(campaign_path)
+        self._character_state.load()
 
         # Progress pointer + session number
         progress_path = campaign_path / "progress.json"
@@ -453,6 +459,11 @@ class MemoryManager:
         """Current scene/section index (0 = before the adventure begins)."""
         return self._progress
 
+    @property
+    def character_state(self) -> Optional[CharacterStateStore]:
+        """Live character state overlay store for the loaded campaign."""
+        return self._character_state
+
     # ------------------------------------------------------------------
     # Phase H — RAPTOR
     # ------------------------------------------------------------------
@@ -604,6 +615,14 @@ class MemoryManager:
             cache_file = campaign_dir / cache_name
             if cache_file.exists():
                 cache_file.unlink()
+
+        # Clear live character state overlay (without touching character.md)
+        if self._character_state is not None:
+            self._character_state.clear()
+        else:
+            state_file = campaign_dir / "character_state.json"
+            if state_file.exists():
+                state_file.unlink()
 
         llm_client, embedder = build_graphiti_clients(self._settings)
         self._graph = GraphitiStore(db_path, llm_client, embedder)

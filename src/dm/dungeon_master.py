@@ -33,6 +33,7 @@ from src.dm.context_builder import (
     detect_dm_state_transition,
     detect_narrative_state,
 )
+from src.dm.memory.character_state import CharacterLiveState, CharacterStateStore
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DEFAULT_PERSONALITY, DMPersonality
 from src.llm.base import LLMProvider
@@ -89,6 +90,15 @@ class DungeonMaster:
         self._state: NarrativeState = NarrativeState.EXPLORATION
         self._last_roll_results: list = []
         self._active_character_index: int = 0
+        raw_store = getattr(memory, "character_state", None)
+        self._character_state: CharacterStateStore = (
+            raw_store
+            if isinstance(raw_store, CharacterStateStore)
+            else CharacterStateStore(campaign_path=None)
+        )
+        chars = getattr(self._campaign, "characters", None)
+        if isinstance(chars, list):
+            self._character_state.sync_party(chars)
         # Ephemeral context cached between first_pass() / stream_first_pass()
         # and respond_with_rolls() / stream_with_rolls().
         self._pending_player_input: str | None = None
@@ -193,6 +203,7 @@ class DungeonMaster:
             token_budget=self._system_prompt_budget(),
             personality=self._personality,
             llm_fn=self._make_llm_fn(),
+            character_states=self.party_live_states(),
         )
         messages = [
             {"role": "system", "content": system_prompt},
@@ -278,6 +289,7 @@ class DungeonMaster:
             token_budget=self._system_prompt_budget(),
             personality=self._personality,
             llm_fn=self._make_llm_fn(),
+            character_states=self.party_live_states(),
         )
 
         session_msgs = self._trim_session_to_budget(
@@ -720,6 +732,48 @@ class DungeonMaster:
             raise IndexError(f"No party member at index {index} (party size {len(party)}).")
         self._active_character_index = index
 
+    # ------------------------------------------------------------------
+    # Live character & party state tracking (Ticket #7)
+    # ------------------------------------------------------------------
+
+    def get_character_state(
+        self, character: Optional[Character] = None
+    ) -> CharacterLiveState:
+        """Return live state for *character* (defaults to the active character)."""
+        target = character if character is not None else self.active_character
+        return self._character_state.ensure(target)
+
+    def party_live_states(self) -> dict[str, CharacterLiveState]:
+        """Return live state snapshots for every real character in the party."""
+        chars = getattr(self._campaign, "characters", None)
+        if not isinstance(chars, list):
+            return {}
+        return {
+            char.name: self._character_state.ensure(char)
+            for char in chars
+            if isinstance(char, Character)
+        }
+
+    def update_hp(self, expr: str) -> dict:
+        """Adjust the active character's HP or temporary HP."""
+        return self._character_state.apply_hp(self.active_character, expr)
+
+    def update_spell_slot(self, expr: str) -> dict:
+        """Spend or restore a spell slot for the active character."""
+        return self._character_state.apply_slot(self.active_character, expr)
+
+    def update_condition(self, expr: str) -> dict:
+        """Add or remove an active condition on the active character."""
+        return self._character_state.apply_condition(self.active_character, expr)
+
+    def take_rest(self, expr: str) -> dict:
+        """Apply a short or long rest to the active character."""
+        return self._character_state.apply_rest(self.active_character, expr)
+
+    def update_loot(self, expr: str) -> dict:
+        """Add or remove gold or inventory items for the active character."""
+        return self._character_state.apply_loot(self.active_character, expr)
+
     @staticmethod
     def _attribute(text: str, speaker: str | None) -> str:
         """Prefix *text* with ``[speaker]`` attribution when a speaker is given."""
@@ -787,6 +841,7 @@ class DungeonMaster:
             token_budget=self._system_prompt_budget(),
             personality=self._personality,
             llm_fn=self._make_llm_fn(),
+            character_states=self.party_live_states(),
         )
         session_msgs = self._trim_session_to_budget(
             self._memory.session_messages(), system_prompt, player_input
@@ -1016,6 +1071,7 @@ class DungeonMaster:
             token_budget=self._system_prompt_budget(),
             personality=self._personality,
             llm_fn=self._make_llm_fn(),
+            character_states=self.party_live_states(),
         )
 
         session_msgs = self._trim_session_to_budget(

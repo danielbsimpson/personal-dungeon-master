@@ -49,6 +49,7 @@ from src.campaign.parser import ParsedCampaign, parse_campaign
 from src.config import Settings
 from src.config import settings as _default_settings
 from src.dm.dungeon_master import DungeonMaster
+from src.dm.memory.character_state import CharacterLiveState, effective_inventory
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DEFAULT_PERSONALITY, PERSONALITIES, get_personality
 from src.llm.factory import create_provider
@@ -109,6 +110,12 @@ class CommandRequest(BaseModel):
     scene: Optional[str] = None    # /scene [next|<number>]
     combat: Optional[str] = None   # /combat [start|end|toggle]
     party: Optional[str] = None    # /party [name|number]
+    arg: Optional[str] = None      # generic command argument
+    hp: Optional[str] = None       # /hp <+N|-N|N|temp N>
+    slot: Optional[str] = None     # /slot <level> [use|restore|+N|-N]
+    condition: Optional[str] = None  # /condition <add|remove> <name>
+    rest: Optional[str] = None     # /rest <short|long> [hp]
+    loot: Optional[str] = None     # /loot <add|remove> <item|N gp>
 
 
 # ---------------------------------------------------------------------------
@@ -285,11 +292,42 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
     cmd = body.command
 
     if cmd == "status":
+        get_state = getattr(session.dm, "get_character_state", None)
+        primary_state = get_state(session.campaign.character) if callable(get_state) else None
+        if not isinstance(primary_state, CharacterLiveState):
+            primary_state = None
+        chars = getattr(session.campaign, "characters", None)
+        if not isinstance(chars, list):
+            chars = [session.campaign.character]
+        party_states: dict[str, CharacterLiveState] = {}
+        get_party = getattr(session.dm, "party_live_states", None)
+        if callable(get_party):
+            raw_party_states = get_party()
+            if isinstance(raw_party_states, dict):
+                party_states = {
+                    k: v for k, v in raw_party_states.items() if isinstance(v, CharacterLiveState)
+                }
         return {
             "command": "status",
-            "data": _character_to_dict(session.campaign.character),
-            "party": _party_to_dict(session.campaign.characters),
+            "data": _character_to_dict(session.campaign.character, primary_state),
+            "party": _party_to_dict(chars, party_states),
         }
+
+    if cmd in ("hp", "slot", "condition", "rest", "loot"):
+        handlers = {
+            "hp": (session.dm.update_hp, body.hp),
+            "slot": (session.dm.update_spell_slot, body.slot),
+            "condition": (session.dm.update_condition, body.condition),
+            "rest": (session.dm.take_rest, body.rest),
+            "loot": (session.dm.update_loot, body.loot),
+        }
+        handler, raw_arg = handlers[cmd]
+        value = raw_arg if raw_arg is not None else (body.arg or "")
+        try:
+            result = handler(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"command": cmd, "data": result}
 
     if cmd == "journal":
         entities = await session.memory.get_entities()
@@ -603,8 +641,42 @@ def _roll_to_dict(result) -> dict:
     }
 
 
-def _character_to_dict(char) -> dict:
+def _character_to_dict(
+    char, live_state: CharacterLiveState | None = None
+) -> dict:
     scores = char.ability_scores
+    if live_state is not None:
+        equipment = effective_inventory(char, live_state)
+        data = {
+            "name": char.name,
+            "race": char.race,
+            "character_class": char.character_class,
+            "subclass": char.subclass,
+            "level": char.level,
+            "hit_points": live_state.current_hp,
+            "max_hit_points": live_state.max_hp,
+            "temp_hp": live_state.temp_hp,
+            "armor_class": char.armor_class,
+            "speed": char.speed,
+            "proficiency_bonus": char.proficiency_bonus,
+            "passive_perception": char.passive_perception,
+            "spell_slots": dict(live_state.spell_slots),
+            "max_spell_slots": dict(live_state.max_spell_slots),
+            "conditions": list(live_state.conditions),
+            "gold": live_state.gold,
+            "inventory": [e.get("item") or e.get("name") or "" for e in equipment],
+            "notes": list(live_state.notes),
+            "ability_scores": {
+                "strength": scores.strength,
+                "dexterity": scores.dexterity,
+                "constitution": scores.constitution,
+                "intelligence": scores.intelligence,
+                "wisdom": scores.wisdom,
+                "charisma": scores.charisma,
+            },
+            "equipment": equipment,
+        }
+        return data
     return {
         "name": char.name,
         "race": char.race,
@@ -628,6 +700,13 @@ def _character_to_dict(char) -> dict:
     }
 
 
-def _party_to_dict(characters) -> list[dict]:
+def _party_to_dict(
+    characters,
+    live_states: dict[str, CharacterLiveState] | None = None,
+) -> list[dict]:
     """Serialise every party member for the ``/status`` response."""
-    return [_character_to_dict(char) for char in characters]
+    states = live_states or {}
+    return [
+        _character_to_dict(char, states.get(getattr(char, "name", "")))
+        for char in characters
+    ]
