@@ -1002,3 +1002,182 @@ class TestStickyCombat:
         with pytest.raises(ValueError, match="/combat"):
             dm.set_combat_mode("banana")
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestSplitPrerollSafe & TestStreamingTwoPhase (Ticket #6)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestSplitPrerollSafe:
+    def test_no_tag_yields_all(self):
+        assert DungeonMaster._split_preroll_safe("Hello world.") == ("Hello world.", "", False)
+
+    def test_ordinary_brackets_not_held_back(self):
+        assert DungeonMaster._split_preroll_safe("You find [a key] on the table.") == (
+            "You find [a key] on the table.",
+            "",
+            False,
+        )
+
+    def test_partial_roll_prefixes_buffered(self):
+        for prefix in ("[", "[R", "[RO", "[ROL", "[ROLL", "[r", "[ro", "[rol", "[roll"):
+            safe, rem, saw = DungeonMaster._split_preroll_safe(f"Before {prefix}")
+            assert safe == "Before "
+            assert rem == prefix
+            assert saw is False
+
+    def test_roll_tag_detected_case_insensitively(self):
+        safe, rem, saw = DungeonMaster._split_preroll_safe("Swing! [roll: attack 1d20+5]")
+        assert safe == "Swing! "
+        assert rem == "[roll: attack 1d20+5]"
+        assert saw is True
+
+    def test_text_after_roll_tag_stays_buffered(self):
+        safe, rem, saw = DungeonMaster._split_preroll_safe("A [ROLL: a 1d20] and [ROLL: b 1d6]")
+        assert safe == "A "
+        assert rem == "[ROLL: a 1d20] and [ROLL: b 1d6]"
+        assert saw is True
+
+
+class TestStreamingTwoPhase:
+    def _make_dm(self, pass1_chunks: list[str], pass2_chunks: list[str] | None = None):
+        llm = MagicMock()
+        call_idx = 0
+
+        def _stream(_messages, **_kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            chunks = pass1_chunks if call_idx == 1 else (pass2_chunks or [])
+            return iter(chunks)
+
+        llm.stream = MagicMock(side_effect=_stream)
+        llm.complete = MagicMock(return_value="".join(pass1_chunks))
+        llm.context_window = 4096
+        return DungeonMaster(llm, _make_party_campaign(), _make_rules(), _make_memory())
+
+    async def test_no_roll_turn_streams_and_commits(self):
+        dm = self._make_dm(["The ", "lantern ", "flickers."])
+        emitted = [c async for c in dm.stream_first_pass("I look around.")]
+        assert emitted == ["The ", "lantern ", "flickers."]
+        assert "".join(emitted) == "The lantern flickers."
+        assert dm.pending_roll_requests == []
+        assert dm.last_stream_interrupted is False
+        dm._memory.record_turn.assert_called_once_with(
+            "I look around.", "The lantern flickers.", 1, None
+        )
+
+    async def test_roll_turn_buffers_split_tag_and_streams_second_pass_digital_and_physical(self):
+        from src.dice.die import Die, RollResult
+
+        dm = self._make_dm(
+            ["You lunge ", "forward. [R", "OLL: attack 1d20+5] ignored outcome"],
+            ["Your blade ", "strikes true!"],
+        )
+        p1 = [c async for c in dm.stream_first_pass("I attack!", speaker="Mira")]
+        assert "".join(p1) == "You lunge forward. "
+        assert len(dm.pending_roll_requests) == 1
+        assert dm.pending_roll_requests[0].label == "attack"
+        dm._memory.record_turn.assert_not_called()
+
+        # Digital roll result
+        digital = RollResult(die=Die.D20, rolls=[15], modifier=5, total=20, label="attack")
+        p2 = [c async for c in dm.stream_with_rolls("I attack!", [digital])]
+        assert "".join(p2) == "Your blade strikes true!"
+        assert dm.pending_roll_requests == []
+
+        # Speaker attribution preserved in both LLM passes and memory.
+        p1_user = dm._llm.stream.call_args_list[0][0][0][-1]["content"]
+        p2_msgs = dm._llm.stream.call_args_list[1][0][0]
+        assert p1_user == "[Mira] I attack!"
+        assert p2_msgs[1]["content"] == "[Mira] I attack!"
+        assert "[Awaiting roll: attack]" in p2_msgs[2]["content"]
+        dm._memory.record_turn.assert_called_once()
+        rec_args = dm._memory.record_turn.call_args[0]
+        assert rec_args[0] == "I attack!"
+        assert "Your blade strikes true!" in rec_args[1]
+        assert "[Rolls this turn: Attack 20]" in rec_args[1]
+        assert rec_args[3] == "Mira"
+
+        # Physical roll result (rolls=[])
+        dm2 = self._make_dm(["Check! [ROLL: stealth 1d20+2]"], ["You vanish."])
+        _ = [c async for c in dm2.stream_first_pass("I hide.", speaker="Aldric")]
+        phys = RollResult(die=Die.D20, rolls=[], modifier=2, total=17, label="stealth")
+        p2_phys = [c async for c in dm2.stream_with_rolls("I hide.", [phys])]
+        assert "".join(p2_phys) == "You vanish."
+        assert "[Rolls this turn: Stealth 17]" in dm2._memory.record_turn.call_args[0][1]
+
+    async def test_phase1_interrupt_records_only_emitted_text_not_partial_tag(self):
+        import threading
+
+        cancel_event = threading.Event()
+        dm = self._make_dm([])
+
+        def _chunks(_messages, **_kwargs):
+            yield "Shadows "
+            yield "creep [RO"
+            cancel_event.set()
+            yield "LL: stealth 1d20]"
+
+        dm._llm.stream = MagicMock(side_effect=_chunks)
+        emitted = [c async for c in dm.stream_first_pass("I peek.", cancel_event=cancel_event)]
+
+        assert "".join(emitted) == "Shadows creep "
+        assert dm.last_stream_interrupted is True
+        assert dm.pending_roll_requests == []
+        dm._memory.record_turn.assert_called_once_with(
+            "I peek.", "Shadows creep ", 1, None
+        )
+
+    async def test_phase2_interrupt_records_only_emitted_outcome_text(self):
+        import threading
+
+        from src.dice.die import Die, RollResult
+
+        cancel_event = threading.Event()
+        dm = self._make_dm(["Roll! [ROLL: attack 1d20+3]"], [])
+
+        call_idx = 0
+
+        def _stream(_messages, **_kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                yield "Roll! [ROLL: attack 1d20+3]"
+            else:
+                yield "You swing "
+                cancel_event.set()
+                yield "and finish the goblin!"
+
+        dm._llm.stream = MagicMock(side_effect=_stream)
+        _ = [c async for c in dm.stream_first_pass("I attack!")]
+        res = RollResult(die=Die.D20, rolls=[12], modifier=3, total=15, label="attack")
+        p2 = [c async for c in dm.stream_with_rolls("I attack!", [res], cancel_event=cancel_event)]
+
+        assert "".join(p2) == "You swing "
+        assert dm.last_stream_interrupted is True
+        recorded = dm._memory.record_turn.call_args[0][1]
+        assert recorded.startswith("You swing ")
+        assert "finish the goblin" not in recorded
+        assert "[Rolls this turn: Attack 15]" in recorded
+
+    async def test_legacy_respond_stream_attributes_speaker_and_excludes_unemitted_buffer(self):
+        import threading
+
+        cancel_event = threading.Event()
+        dm = self._make_dm([])
+
+        def _chunks(_messages, **_kwargs):
+            yield "Start [ROLL: att"
+            cancel_event.set()
+            yield "ack 1d20]"
+
+        dm._llm.stream = MagicMock(side_effect=_chunks)
+        emitted = [
+            c async for c in dm.respond_stream("go", cancel_event=cancel_event, speaker="Mira")
+        ]
+        assert any("interrupted" in c for c in emitted)
+        assert dm._llm.stream.call_args[0][0][-1]["content"] == "[Mira] go"
+        recorded = dm._memory.record_turn.call_args[0][1]
+        assert recorded == "Start "
+        assert "[ROLL:" not in recorded
+

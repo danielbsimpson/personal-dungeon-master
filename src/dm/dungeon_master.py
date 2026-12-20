@@ -89,12 +89,15 @@ class DungeonMaster:
         self._state: NarrativeState = NarrativeState.EXPLORATION
         self._last_roll_results: list = []
         self._active_character_index: int = 0
-        # Ephemeral context cached between first_pass() and respond_with_rolls().
+        # Ephemeral context cached between first_pass() / stream_first_pass()
+        # and respond_with_rolls() / stream_with_rolls().
         self._pending_player_input: str | None = None
         self._pending_first_response: str | None = None
         self._pending_system_prompt: str | None = None
         self._pending_session_msgs: list | None = None
         self._pending_speaker: str | None = None
+        self._pending_roll_requests: list = []
+        self._last_stream_interrupted: bool = False
 
     # ------------------------------------------------------------------
     # Token budget helpers
@@ -317,17 +320,10 @@ class DungeonMaster:
         first_response:
             The LLM's first-pass response (returned by :meth:`first_pass`).
         """
-        self._pending_player_input = None
-        self._pending_first_response = None
-        self._pending_system_prompt = None
-        self._pending_session_msgs = None
-
-        self._last_roll_results = []
-        self._turn += 1
-        await self._memory.record_turn(player_input, first_response, self._turn, speaker)
-        self._maybe_advance_progress(first_response)
-        self._state = detect_dm_state_transition(first_response, self._state)
-        self._maybe_schedule_raptor_rebuild()
+        self._clear_pending_turn()
+        await self._commit_turn(
+            player_input, first_response, speaker=speaker, roll_results=[]
+        )
 
     async def respond_with_rolls(
         self, player_input: str, roll_results: list, speaker: str | None = None
@@ -360,34 +356,51 @@ class DungeonMaster:
         if speaker is None:
             speaker = self._pending_speaker
 
-        # Clear pending state.
-        self._pending_player_input = None
-        self._pending_first_response = None
-        self._pending_system_prompt = None
-        self._pending_session_msgs = None
-        self._pending_speaker = None
+        self._clear_pending_turn()
 
         dm_response = await self._second_pass(
             player_input, roll_results, first_response, system_prompt, session_msgs, speaker
         )
 
-        # Step 7: append a roll summary to the stored response so future
-        # turns can reference what was rolled and the outcomes.
-        roll_summary = ", ".join(
-            f"{r.label.title()} {r.total}" for r in roll_results
+        await self._commit_turn(
+            player_input, dm_response, speaker=speaker, roll_results=roll_results
         )
-        recorded_response = f"{dm_response}\n\n---\n[Rolls this turn: {roll_summary}]"
-
-        self._last_roll_results = list(roll_results)
-        self._turn += 1
-        await self._memory.record_turn(player_input, recorded_response, self._turn, speaker)
-        self._maybe_advance_progress(dm_response)
-        self._state = detect_dm_state_transition(dm_response, self._state)
-        self._maybe_schedule_raptor_rebuild()
-
         return dm_response
 
-    async def _second_pass(
+    def _clear_pending_turn(self) -> None:
+        """Reset ephemeral state cached between phase 1 and phase 2."""
+        self._pending_player_input = None
+        self._pending_first_response = None
+        self._pending_system_prompt = None
+        self._pending_session_msgs = None
+        self._pending_speaker = None
+        self._pending_roll_requests = []
+
+    async def _commit_turn(
+        self,
+        player_input: str,
+        dm_response: str,
+        *,
+        speaker: str | None = None,
+        roll_results: list | None = None,
+    ) -> None:
+        """Persist a completed (or interrupted) turn and update post-turn state."""
+        rolls = list(roll_results or [])
+        if rolls:
+            roll_summary = ", ".join(f"{r.label.title()} {r.total}" for r in rolls)
+            recorded_response = f"{dm_response}\n\n---\n[Rolls this turn: {roll_summary}]"
+        else:
+            recorded_response = dm_response
+
+        self._last_roll_results = rolls
+        self._turn += 1
+        await self._memory.record_turn(player_input, recorded_response, self._turn, speaker)
+        if dm_response.strip():
+            self._maybe_advance_progress(dm_response)
+            self._state = detect_dm_state_transition(dm_response, self._state)
+        self._maybe_schedule_raptor_rebuild()
+
+    def _build_second_pass_messages(
         self,
         player_input: str,
         roll_results: list,
@@ -395,33 +408,11 @@ class DungeonMaster:
         system_prompt: str | None,
         session_msgs: list,
         speaker: str | None = None,
-    ) -> str:
-        """
-        Execute the second LLM call, narrating the outcome of the dice rolls.
-
-        The message list follows the structure from ACTION.md Step 5:
-        ``[system] → [user: original action] → [assistant: first pass with
-        placeholders] → [user: roll results + narration request]``.
-
-        Parameters
-        ----------
-        player_input:
-            The original player action text.
-        roll_results:
-            Roll outcomes to inject into the follow-up message.
-        first_response:
-            The LLM's first-pass response; ``[ROLL: ...]`` tags are replaced
-            with ``[Awaiting roll: <label>]`` placeholders before use.
-        system_prompt:
-            Full system prompt from the first pass (``None`` falls back to
-            an empty string, which should not happen in normal usage).
-        session_msgs:
-            Session window messages from the first pass.
-        """
+    ) -> list[dict]:
+        """Build the message list for narrating dice roll outcomes."""
         roll_requests = parse_roll_tags(first_response)
         placeholdered = placeholder_rolls(first_response, roll_requests)
 
-        # Build a clean roll-results message for the LLM.
         lines: list[str] = []
         for r in roll_results:
             if not r.rolls:
@@ -444,7 +435,7 @@ class DungeonMaster:
             "Roll results:\n" + "\n".join(lines) + "\n\nPlease narrate the outcome."
         )
 
-        messages = (
+        return (
             [{"role": "system", "content": system_prompt or ""}]
             + session_msgs
             + [{"role": "user", "content": self._attribute(player_input, speaker)}]
@@ -452,6 +443,21 @@ class DungeonMaster:
             + [{"role": "user", "content": roll_message}]
         )
 
+    async def _second_pass(
+        self,
+        player_input: str,
+        roll_results: list,
+        first_response: str,
+        system_prompt: str | None,
+        session_msgs: list,
+        speaker: str | None = None,
+    ) -> str:
+        """
+        Execute the second LLM call, narrating the outcome of the dice rolls.
+        """
+        messages = self._build_second_pass_messages(
+            player_input, roll_results, first_response, system_prompt, session_msgs, speaker
+        )
         return self._llm.complete(
             messages,
             temperature=self._settings.dm_temperature,
@@ -618,6 +624,16 @@ class DungeonMaster:
         return self._last_roll_results
 
     @property
+    def pending_roll_requests(self) -> list:
+        """Roll requests captured by the most recent :meth:`stream_first_pass`."""
+        return list(self._pending_roll_requests)
+
+    @property
+    def last_stream_interrupted(self) -> bool:
+        """True if the most recent streaming call stopped early due to cancellation."""
+        return self._last_stream_interrupted
+
+    @property
     def narrative_state(self) -> NarrativeState:
         """The currently active :class:`~src.rules.reference.NarrativeState`."""
         return self._state
@@ -715,8 +731,201 @@ class DungeonMaster:
         return self._rules
 
     # ------------------------------------------------------------------
-    # Streaming support (Phase 10)
+    # Streaming support (Phase 10 + Ticket #6 two-phase streaming)
     # ------------------------------------------------------------------
+
+    _ROLL_PREFIX = "[roll:"
+
+    @classmethod
+    def _split_preroll_safe(cls, buf: str) -> tuple[str, str, bool]:
+        """Split *buf* into ``(safe_to_emit, remaining_buffer, saw_roll_tag)``.
+
+        Buffers any trailing prefix of ``[ROLL:`` (case-insensitive) across
+        chunk boundaries without holding back ordinary bracketed prose.
+        Once ``[ROLL:`` is detected, ``saw_roll_tag`` is ``True`` and
+        everything from ``[ROLL:`` onward remains buffered.
+        """
+        lower = buf.lower()
+        idx = lower.find(cls._ROLL_PREFIX)
+        if idx != -1:
+            return buf[:idx], buf[idx:], True
+
+        max_prefix = min(len(buf), len(cls._ROLL_PREFIX) - 1)
+        for length in range(max_prefix, 0, -1):
+            if lower.endswith(cls._ROLL_PREFIX[:length]):
+                return buf[:-length], buf[-length:], False
+
+        return buf, "", False
+
+    async def stream_first_pass(
+        self,
+        player_input: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        speaker: str | None = None,
+    ):
+        """Stream phase 1 narration, pausing before any ``[ROLL: ...]`` tag.
+
+        - If no valid roll tag appears and streaming completes normally, the
+          turn is committed immediately and :attr:`pending_roll_requests` is empty.
+        - If a valid roll tag appears and streaming completes normally, only
+          pre-roll narration is yielded, :attr:`pending_roll_requests` holds
+          the parsed requests, and the caller follows up with
+          :meth:`stream_with_rolls`.
+        - If interrupted via *cancel_event* (or closed early), only the text
+          actually emitted to the caller is recorded and the turn concludes.
+        """
+        await self._flush_memory()
+        self._state = detect_narrative_state(player_input, current_state=self._state)
+
+        system_prompt = await build_system_prompt(
+            campaign=self._campaign,
+            rules=self._rules,
+            memory=self._memory,
+            state=self._state,
+            current_text=player_input,
+            token_budget=self._system_prompt_budget(),
+            personality=self._personality,
+            llm_fn=self._make_llm_fn(),
+        )
+        session_msgs = self._trim_session_to_budget(
+            self._memory.session_messages(), system_prompt, player_input
+        )
+        messages = (
+            [{"role": "system", "content": system_prompt}]
+            + session_msgs
+            + [{"role": "user", "content": self._attribute(player_input, speaker)}]
+        )
+
+        self._last_stream_interrupted = False
+        self._pending_roll_requests = []
+
+        emitted_parts: list[str] = []
+        tail_parts: list[str] = []
+        pending = ""
+        saw_roll_tag = False
+        interrupted = False
+        completed_loop = False
+        roll_requests: list = []
+
+        try:
+            for chunk in self._llm.stream(
+                messages,
+                temperature=self._settings.dm_temperature,
+                max_tokens=self._settings.max_tokens,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    interrupted = True
+                    break
+
+                if not saw_roll_tag:
+                    pending += chunk
+                    safe, pending, saw_roll_tag = self._split_preroll_safe(pending)
+                    if safe:
+                        emitted_parts.append(safe)
+                        yield safe
+                    if saw_roll_tag:
+                        tail_parts.append(pending)
+                        pending = ""
+                else:
+                    tail_parts.append(chunk)
+
+            completed_loop = True
+
+            if not interrupted:
+                if not saw_roll_tag:
+                    if pending:
+                        emitted_parts.append(pending)
+                        yield pending
+                        pending = ""
+                else:
+                    raw_first = "".join(emitted_parts) + "".join(tail_parts)
+                    roll_requests = parse_roll_tags(raw_first)
+                    if not roll_requests:
+                        # Unparseable tag (e.g. unknown die): emit as plain prose.
+                        tail_text = "".join(tail_parts)
+                        if tail_text:
+                            emitted_parts.append(tail_text)
+                            yield tail_text
+        finally:
+            if not completed_loop:
+                interrupted = True
+                roll_requests = []
+
+            self._last_stream_interrupted = interrupted
+            emitted_text = "".join(emitted_parts)
+
+            if not interrupted and roll_requests:
+                self._pending_player_input = player_input
+                self._pending_first_response = emitted_text + "".join(tail_parts)
+                self._pending_system_prompt = system_prompt
+                self._pending_session_msgs = session_msgs
+                self._pending_speaker = speaker
+                self._pending_roll_requests = roll_requests
+            else:
+                self._clear_pending_turn()
+                await self._commit_turn(
+                    player_input,
+                    emitted_text,
+                    speaker=speaker,
+                    roll_results=[],
+                )
+
+    async def stream_with_rolls(
+        self,
+        player_input: str,
+        roll_results: list,
+        *,
+        cancel_event: threading.Event | None = None,
+        speaker: str | None = None,
+    ):
+        """Stream phase 2 outcome narration for the supplied *roll_results*.
+
+        Records only the outcome text actually emitted (plus the roll summary
+        footer) if interrupted mid-stream.
+        """
+        system_prompt = self._pending_system_prompt
+        session_msgs = self._pending_session_msgs or []
+        first_response = self._pending_first_response or ""
+        resolved_speaker = speaker if speaker is not None else self._pending_speaker
+        self._clear_pending_turn()
+
+        messages = self._build_second_pass_messages(
+            player_input,
+            roll_results,
+            first_response,
+            system_prompt,
+            session_msgs,
+            resolved_speaker,
+        )
+
+        self._last_stream_interrupted = False
+        emitted_parts: list[str] = []
+        interrupted = False
+        completed_loop = False
+
+        try:
+            for chunk in self._llm.stream(
+                messages,
+                temperature=self._settings.dm_temperature,
+                max_tokens=self._settings.max_tokens,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    interrupted = True
+                    break
+                emitted_parts.append(chunk)
+                yield chunk
+            completed_loop = True
+        finally:
+            if not completed_loop:
+                interrupted = True
+            self._last_stream_interrupted = interrupted
+            await self._commit_turn(
+                player_input,
+                "".join(emitted_parts),
+                speaker=resolved_speaker,
+                roll_results=roll_results,
+            )
 
     @staticmethod
     def _split_safe_text(
@@ -815,7 +1024,7 @@ class DungeonMaster:
         messages = (
             [{"role": "system", "content": system_prompt}]
             + session_msgs
-            + [{"role": "user", "content": player_input}]
+            + [{"role": "user", "content": self._attribute(player_input, speaker)}]
         )
 
         roll_results: list = []
@@ -839,27 +1048,29 @@ class DungeonMaster:
                     response_parts.append(safe)
                     yield safe
         finally:
-            # Flush any remaining buffered text (including incomplete tags).
-            if pending:
+            # Flush remaining buffered text only when not interrupted so
+            # memory strictly matches what was emitted to the player.
+            if pending and not interrupted:
                 tags = parse_roll_tags(pending)
                 if tags:
                     results = [roll(req) for req in tags]
                     roll_results.extend(results)
                     resolved = substitute_rolls(pending, results)
                     response_parts.append(resolved)
-                    if not interrupted:
-                        yield resolved
+                    yield resolved
                 else:
                     response_parts.append(pending)
-                    if not interrupted:
-                        yield pending
+                    yield pending
 
             if interrupted:
                 yield "\n\n*[interrupted]*"
 
             full_response = "".join(response_parts)
+            self._last_stream_interrupted = interrupted
             self._last_roll_results = roll_results
             self._turn += 1
             await self._memory.record_turn(player_input, full_response, self._turn, speaker)
-            self._maybe_advance_progress(full_response)
-            self._state = detect_dm_state_transition(full_response, self._state)
+            if full_response.strip():
+                self._maybe_advance_progress(full_response)
+                self._state = detect_dm_state_transition(full_response, self._state)
+            self._maybe_schedule_raptor_rebuild()

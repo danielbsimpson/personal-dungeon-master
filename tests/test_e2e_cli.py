@@ -156,3 +156,153 @@ async def test_scripted_cli_session_end_to_end(tmp_path, monkeypatch, _example_c
     # The auto-rolled result was fed back into the outcome-narration call.
     second_pass_msgs = llm.calls[-1]
     assert any("Roll results" in m["content"] for m in second_pass_msgs)
+
+
+class _ChunkedFakeLLM(LLMProvider):
+    """Deterministic streaming provider that emits pre-split token chunks."""
+
+    context_window = 8192
+
+    def __init__(self, chunk_sequences: list[list[str]]) -> None:
+        self._seqs = chunk_sequences
+        self._i = 0
+        self.calls: list[list[dict]] = []
+
+    def complete(self, messages: list[dict], **kwargs) -> str:
+        return "".join(self.stream(messages, **kwargs))
+
+    def stream(self, messages: list[dict], **kwargs) -> Iterator[str]:
+        self.calls.append(messages)
+        if self._i < len(self._seqs):
+            seq = self._seqs[self._i]
+            self._i += 1
+            for chunk in seq:
+                yield chunk
+        else:
+            yield "The tale continues."
+
+
+async def test_e2e_streaming_two_phase_physical_roll_and_party_prompts(
+    tmp_path, monkeypatch, _example_campaign
+):
+    settings = Settings(
+        memory_dir=tmp_path / "memory",
+        raptor_enabled=False,
+        memorag_enabled=False,
+        compression_enabled=False,
+        session_window=20,
+    )
+    rules = load_rules(settings)
+    monkeypatch.setattr(manager_mod, "GraphitiStore", _FakeGraph)
+    monkeypatch.setattr(manager_mod, "build_graphiti_clients", lambda _s: (None, None))
+
+    # Give the campaign a second party member to verify speaker attribution and prompt updates.
+    second_char = _example_campaign.characters[0].model_copy(
+        update={"name": "Mira", "character_class": "Wizard"}
+    )
+    _example_campaign.characters.append(second_char)
+
+    memory = MemoryManager(memory_dir=settings.memory_dir, settings=settings)
+    await memory.load("example-campaign")
+
+    llm = _ChunkedFakeLLM(
+        [
+            ["Welcome to ", "Barrowmere."],  # opening (complete)
+            ["The wind ", "stirs softly."],  # turn 1: no-roll streamed
+            ["You swing! [R", "OLL: attack 1d20+5] ignored"],  # turn 2: pass 1 (split tag)
+            ["Your strike ", "hits solidly!"],  # turn 2: pass 2 (physical roll)
+        ]
+    )
+    dm = DungeonMaster(
+        llm=llm,
+        campaign=_example_campaign,
+        rules=rules,
+        memory=memory,
+        settings=settings,
+        personality=DEFAULT_PERSONALITY,
+    )
+
+    seen_prompts: list[str] = []
+    player_inputs = iter(
+        [
+            "I listen quietly.",
+            "Mira: I attack the goblin!",
+            "/quit",
+        ]
+    )
+
+    def fake_ask(prompt: str = "", default=None, **kwargs):
+        if "Your roll" in str(prompt):
+            return "18"  # physical die total
+        seen_prompts.append(str(prompt))
+        return next(player_inputs)
+
+    monkeypatch.setattr(cli, "Prompt", types.SimpleNamespace(ask=fake_ask))
+    await cli.run_session(dm, memory, rules)
+
+    # First prompt shows first character; after Mira: switch & combat trigger, next prompt reflects both.
+    assert "Torben" in seen_prompts[0]
+    assert "Mira" in seen_prompts[2]
+    assert "COMBAT" in seen_prompts[2]
+
+    # Speaker attribution preserved in both streamed passes and recorded memory.
+    p1_user = llm.calls[2][-1]["content"]
+    p2_msgs = llm.calls[3]
+    assert p1_user == "[Mira] I attack the goblin!"
+    assert p2_msgs[1]["content"] == "[Mira] I attack the goblin!"
+    assert any("total 18" in m["content"] for m in p2_msgs)
+    mem_text = " ".join(m["content"] for m in memory.session_messages())
+    assert "[Mira] I attack the goblin!" in mem_text
+    assert "[Rolls this turn: Attack 18]" in mem_text
+
+
+async def test_e2e_mid_stream_interruption_records_only_emitted_text(
+    tmp_path, monkeypatch, _example_campaign
+):
+    import threading
+
+    settings = Settings(
+        memory_dir=tmp_path / "memory",
+        raptor_enabled=False,
+        memorag_enabled=False,
+        compression_enabled=False,
+        session_window=20,
+    )
+    rules = load_rules(settings)
+    monkeypatch.setattr(manager_mod, "GraphitiStore", _FakeGraph)
+    monkeypatch.setattr(manager_mod, "build_graphiti_clients", lambda _s: (None, None))
+
+    memory = MemoryManager(memory_dir=settings.memory_dir, settings=settings)
+    await memory.load("example-campaign")
+
+    cancel_ev = threading.Event()
+
+    class _InterruptLLM(LLMProvider):
+        context_window = 8192
+
+        def complete(self, messages: list[dict], **kwargs) -> str:
+            return "Opening scene."
+
+        def stream(self, messages: list[dict], **kwargs) -> Iterator[str]:
+            yield "First part "
+            yield "and [RO"
+            cancel_ev.set()
+            yield "LL: stealth 1d20] never emitted"
+
+    dm = DungeonMaster(
+        llm=_InterruptLLM(),
+        campaign=_example_campaign,
+        rules=rules,
+        memory=memory,
+        settings=settings,
+        personality=DEFAULT_PERSONALITY,
+    )
+
+    interrupted = await cli._stream_dm_response_two_phase(
+        dm, "I sneak ahead.", first_pass_cancel=cancel_ev
+    )
+    assert interrupted is True
+    assert dm.pending_roll_requests == []
+    recorded_msgs = memory.session_messages()
+    assistant_msgs = [m["content"] for m in recorded_msgs if m["role"] == "assistant"]
+    assert assistant_msgs == ["First part and "]

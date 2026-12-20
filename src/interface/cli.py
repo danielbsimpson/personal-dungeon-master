@@ -117,106 +117,127 @@ def print_dm_response(text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Streaming helpers (Phase 10)
+# Streaming helpers (Phase 10 + Ticket #6 two-phase streaming)
 # ---------------------------------------------------------------------------
 
 
-def _make_interrupt_watcher() -> tuple[threading.Event, threading.Thread]:
-    """
-    Return *(cancel_event, thread)* for detecting a player keypress interrupt.
-
-    The background thread blocks on a single keypress using a
-    platform-appropriate method; when a key arrives it sets *cancel_event*.
-    The thread is a daemon so it never prevents the process from exiting.
-    """
-    cancel_event = threading.Event()
-
-    def _listen() -> None:
-        try:
-            if sys.platform == "win32":
-                import msvcrt  # noqa: PLC0415
-
-                msvcrt.getwch()
-            else:
-                import select  # noqa: PLC0415
-                import termios  # noqa: PLC0415
-                import tty  # noqa: PLC0415
-
-                fd = sys.stdin.fileno()
-                old_settings = termios.tcgetattr(fd)
-                try:
-                    tty.setraw(fd)
-                    select.select([sys.stdin], [], [])
-                    sys.stdin.read(1)
-                finally:
-                    termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        except Exception:
-            pass
-        cancel_event.set()
-
-    thread = threading.Thread(target=_listen, daemon=True)
-    return cancel_event, thread
+def _stdin_is_tty() -> bool:
+    """Return True when stdin is an interactive terminal."""
+    return sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
 
 
-async def _stream_dm_response(
-    dm: DungeonMaster, player_input: str, speaker: str | None = None
-) -> bool:
-    """
-    Stream the DM's response to the terminal using :class:`rich.live.Live`.
+class _InterruptWatcher:
+    """Context manager that watches for a single keypress without stealing input."""
 
-    Launches an interrupt-watcher thread so the player can press any key to
-    stop the stream early.  Returns ``True`` if the stream was interrupted,
-    ``False`` if it completed normally.
+    def __init__(self, cancel_event: threading.Event | None = None) -> None:
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    The full (or partial) response and all dice rolls are recorded in memory
-    regardless of whether the stream was cut short — this is handled inside
-    :meth:`~src.dm.dungeon_master.DungeonMaster.respond_stream`.
-    """
-    cancel_event, interrupt_thread = _make_interrupt_watcher()
-    interrupt_thread.start()
+    def __enter__(self) -> threading.Event:
+        if not _stdin_is_tty():
+            return self.cancel_event
 
-    console.print()
-    console.print(
-        "[dim]   (Press any key to interrupt the DM…)[/dim]",
-    )
+        def _listen() -> None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt  # noqa: PLC0415
+
+                    while not self._stop_event.is_set() and not self.cancel_event.is_set():
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                            self.cancel_event.set()
+                            return
+                        self._stop_event.wait(0.025)
+                else:
+                    import select  # noqa: PLC0415
+                    import termios  # noqa: PLC0415
+                    import tty  # noqa: PLC0415
+
+                    fd = sys.stdin.fileno()
+                    old_settings = termios.tcgetattr(fd)
+                    try:
+                        tty.setraw(fd)
+                        while not self._stop_event.is_set() and not self.cancel_event.is_set():
+                            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+                            if ready:
+                                sys.stdin.read(1)
+                                self.cancel_event.set()
+                                return
+                    finally:
+                        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except Exception:  # noqa: BLE001
+                pass
+
+        self._thread = threading.Thread(target=_listen, daemon=True)
+        self._thread.start()
+        return self.cancel_event
+
+    def __exit__(self, *_exc) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.2)
+
+
+def _create_interrupt_watcher(
+    cancel_event: threading.Event | None = None,
+) -> _InterruptWatcher:
+    """Create a keypress interrupt watcher bound to *cancel_event* (if given)."""
+    return _InterruptWatcher(cancel_event)
+
+
+async def _stream_live_panel(
+    stream_factory,
+    dm: DungeonMaster,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, bool]:
+    """Render an async text stream into a live Rich Markdown panel."""
+    if _stdin_is_tty():
+        console.print()
+        console.print("[dim]   (Press any key to interrupt the DM…)[/dim]")
     console.print()
 
     accumulated = ""
-    interrupted = False
 
-    with Live(
-        Panel(
-            Markdown(""),
-            title="[bold green]Dungeon Master[/bold green]",
-            border_style="green",
-            padding=(1, 2),
-        ),
-        console=console,
-        refresh_per_second=12,
-        vertical_overflow="visible",
-    ) as live:
-        async for chunk in dm.respond_stream(
-            player_input, cancel_event=cancel_event, speaker=speaker
-        ):
-            if chunk == "\n\n*[interrupted]*":
-                interrupted = True
-            accumulated += chunk
-            live.update(
-                Panel(
-                    Markdown(accumulated),
-                    title=(
-                        "[bold yellow]Dungeon Master — interrupted[/bold yellow]"
-                        if interrupted
-                        else "[bold green]Dungeon Master[/bold green]"
-                    ),
-                    border_style="yellow" if interrupted else "green",
-                    padding=(1, 2),
+    with _create_interrupt_watcher(cancel_event) as ev:
+        with Live(
+            Panel(
+                Markdown(""),
+                title="[bold green]Dungeon Master[/bold green]",
+                border_style="green",
+                padding=(1, 2),
+            ),
+            console=console,
+            refresh_per_second=12,
+            vertical_overflow="visible",
+        ) as live:
+            async for chunk in stream_factory(ev):
+                accumulated += chunk
+                live.update(
+                    Panel(
+                        Markdown(accumulated),
+                        title="[bold green]Dungeon Master[/bold green]",
+                        border_style="green",
+                        padding=(1, 2),
+                    )
                 )
-            )
 
-    # Cancel event may still be pending — set it so the watcher thread exits.
-    cancel_event.set()
-    return interrupted
+            interrupted = bool(getattr(dm, "last_stream_interrupted", False))
+            if interrupted:
+                display_text = (
+                    f"{accumulated}\n\n*[interrupted]*" if accumulated else "*[interrupted]*"
+                )
+                live.update(
+                    Panel(
+                        Markdown(display_text),
+                        title="[bold yellow]Dungeon Master — interrupted[/bold yellow]",
+                        border_style="yellow",
+                        padding=(1, 2),
+                    )
+                )
+
+    return accumulated, interrupted
 
 
 # ---------------------------------------------------------------------------
@@ -305,56 +326,37 @@ def prompt_player_rolls(roll_requests: list[RollRequest]) -> list[RollResult]:
 
 
 async def _stream_dm_response_two_phase(
-    dm: DungeonMaster, player_input: str, speaker: str | None = None
+    dm: DungeonMaster,
+    player_input: str,
+    speaker: str | None = None,
+    *,
+    first_pass_cancel: threading.Event | None = None,
+    second_pass_cancel: threading.Event | None = None,
 ) -> bool:
+    """Stream a turn live with unified two-phase dice rolling and interruption.
+
+    Returns ``True`` if either streaming pass was interrupted.
     """
-    Two-phase DM response: first-pass LLM call, player roll prompts, then
-    outcome narration.
+    _, interrupted = await _stream_live_panel(
+        lambda ev: dm.stream_first_pass(
+            player_input, cancel_event=ev, speaker=speaker
+        ),
+        dm,
+        cancel_event=first_pass_cancel,
+    )
+    if interrupted or not dm.pending_roll_requests:
+        return interrupted
 
-    If the first-pass response contains no roll tags the turn falls through
-    to the same single-pass path as today.  Returns ``False`` (interruption
-    flag is not applicable for non-streamed responses).
+    roll_results = prompt_player_rolls(dm.pending_roll_requests)
 
-    Parameters
-    ----------
-    dm:
-        Active :class:`~src.dm.dungeon_master.DungeonMaster`.
-    player_input:
-        The player's raw input for this turn.
-
-    Returns
-    -------
-    bool
-        Always ``False`` (reserved for future streaming interrupt support).
-    """
-    with console.status("[green]The DM considers your action…[/green]", spinner="dots"):
-        first_response, roll_requests = await dm.first_pass(player_input, speaker)
-
-    if not roll_requests:
-        # No dice needed — commit the turn and display the response directly.
-        await dm.finalize_no_roll_turn(player_input, first_response, speaker)
-        print_dm_response(first_response)
-        return False
-
-    # Show pre-roll narration (everything before the first [ROLL: tag) so the
-    # player has context for why they're rolling.
-    first_roll_pos = first_response.find("[ROLL:")
-    if first_roll_pos > 0:
-        pre_roll_text = first_response[:first_roll_pos].rstrip()
-        if pre_roll_text:
-            print_dm_response(pre_roll_text)
-
-    # Prompt the player for each requested roll (auto-roll or physical dice).
-    roll_results = prompt_player_rolls(roll_requests)
-
-    # Second pass: narrate the outcome based on the roll values.
-    with console.status(
-        "[green]The DM narrates the outcome…[/green]", spinner="dots"
-    ):
-        final_response = await dm.respond_with_rolls(player_input, roll_results, speaker)
-
-    print_dm_response(final_response)
-    return False
+    _, second_interrupted = await _stream_live_panel(
+        lambda ev: dm.stream_with_rolls(
+            player_input, roll_results, cancel_event=ev, speaker=speaker
+        ),
+        dm,
+        cancel_event=second_pass_cancel,
+    )
+    return second_interrupted
 
 
 # ---------------------------------------------------------------------------

@@ -302,3 +302,108 @@ class TestPersonalityFlag:
 
         mock_console.input.assert_not_called()
         assert captured["personality"] == get_personality("The Bard")
+
+
+class TestStreamingTwoPhaseCLI:
+    def test_unused_single_phase_stream_helper_removed(self):
+        assert not hasattr(cli, "_stream_dm_response")
+
+    async def test_two_phase_streaming_no_roll_turn(self):
+        from unittest.mock import MagicMock
+
+        dm = MagicMock()
+        dm.pending_roll_requests = []
+        dm.last_stream_interrupted = False
+
+        async def _p1(*_args, **_kwargs):
+            yield "The door "
+            yield "creaks open."
+
+        dm.stream_first_pass = _p1
+
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            interrupted = await cli._stream_dm_response_two_phase(dm, "I open the door.", speaker="Mira")
+        finally:
+            cli.console = orig
+
+        assert interrupted is False
+        assert "The door creaks open." in buf.getvalue()
+
+    async def test_two_phase_streaming_roll_turn_and_speaker(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from src.dice.die import RollRequest
+
+        req = RollRequest(label="attack", die=Die.D20, count=1, modifier=5)
+        dm = MagicMock()
+        dm.pending_roll_requests = [req]
+        dm.last_stream_interrupted = False
+        seen = {}
+
+        async def _p1(player_input, *, cancel_event=None, speaker=None):
+            seen["p1"] = (player_input, speaker)
+            yield "You lunge!"
+
+        async def _p2(player_input, roll_results, *, cancel_event=None, speaker=None):
+            seen["p2"] = (player_input, speaker, roll_results[0].total)
+            yield "A solid hit!"
+
+        dm.stream_first_pass = _p1
+        dm.stream_with_rolls = _p2
+
+        fake_result = RollResult(die=Die.D20, rolls=[], modifier=5, total=19, label="attack")
+        monkeypatch.setattr(cli, "prompt_player_rolls", lambda _reqs: [fake_result])
+
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            interrupted = await cli._stream_dm_response_two_phase(dm, "I strike!", speaker="Mira")
+        finally:
+            cli.console = orig
+
+        assert interrupted is False
+        assert seen["p1"] == ("I strike!", "Mira")
+        assert seen["p2"] == ("I strike!", "Mira", 19)
+        assert "You lunge!" in buf.getvalue()
+        assert "A solid hit!" in buf.getvalue()
+
+    async def test_two_phase_streaming_phase1_interrupt_skips_roll_prompt(self, monkeypatch):
+        import threading
+        from unittest.mock import MagicMock
+
+        from src.dice.die import RollRequest
+
+        req = RollRequest(label="attack", die=Die.D20, count=1, modifier=5)
+        dm = MagicMock()
+        dm.pending_roll_requests = [req]
+        dm.last_stream_interrupted = True
+
+        async def _p1(_player_input, *, cancel_event=None, speaker=None):
+            assert cancel_event is not None and cancel_event.is_set()
+            yield "Partial "
+
+        dm.stream_first_pass = _p1
+        monkeypatch.setattr(
+            cli,
+            "prompt_player_rolls",
+            lambda _reqs: (_ for _ in ()).throw(AssertionError("should not prompt after interrupt")),
+        )
+
+        ev = threading.Event()
+        ev.set()
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            interrupted = await cli._stream_dm_response_two_phase(
+                dm, "I attack!", first_pass_cancel=ev
+            )
+        finally:
+            cli.console = orig
+
+        assert interrupted is True
+        assert "interrupted" in buf.getvalue().lower()
