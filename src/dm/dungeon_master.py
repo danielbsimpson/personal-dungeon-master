@@ -116,6 +116,7 @@ class DungeonMaster:
         self._pending_session_msgs: list | None = None
         self._pending_speaker: str | None = None
         self._pending_roll_requests: list = []
+        self._deferred_commit: tuple[str, str, str | None, list] | None = None
         self._last_stream_interrupted: bool = False
 
     # ------------------------------------------------------------------
@@ -328,6 +329,7 @@ class DungeonMaster:
         self._state = NarrativeState.EXPLORATION
         self._resumed = False
         self._last_roll_results = []
+        self._deferred_commit = None
         self._clear_pending_turn()
         chars = getattr(self._campaign, "characters", None)
         if isinstance(chars, list):
@@ -499,26 +501,43 @@ class DungeonMaster:
         self._pending_speaker = None
         self._pending_roll_requests = []
 
-    async def cancel_pending_rolls(self) -> None:
+    async def cancel_pending_rolls(self, *, delivered_text: str | None = None) -> None:
         """Cancel a paused first-pass turn awaiting dice rolls.
 
-        Commits only the pre-roll narration actually emitted to the player and
-        clears pending roll state so the next turn starts cleanly.
+        Commits only the pre-roll narration actually emitted (or delivered) to
+        the player and clears pending roll state so the next turn starts cleanly.
         """
         player_input = self._pending_player_input
         if player_input is None:
             self._clear_pending_turn()
+            self._deferred_commit = None
             return
 
-        emitted_text = self._pending_emitted_text
+        emitted_text = self._pending_emitted_text if delivered_text is None else delivered_text
         speaker = self._pending_speaker
         self._clear_pending_turn()
+        self._deferred_commit = None
         self._last_stream_interrupted = True
         await self._commit_turn(
             player_input,
             emitted_text,
             speaker=speaker,
             roll_results=[],
+        )
+
+    async def commit_streamed_turn(self, *, delivered_text: str | None = None) -> None:
+        """Commit a deferred streaming turn using *delivered_text* when provided."""
+        pending = self._deferred_commit
+        self._deferred_commit = None
+        if pending is None:
+            return
+        player_input, emitted_text, speaker, roll_results = pending
+        text_to_record = emitted_text if delivered_text is None else delivered_text
+        await self._commit_turn(
+            player_input,
+            text_to_record,
+            speaker=speaker,
+            roll_results=roll_results,
         )
 
     async def _commit_turn(
@@ -1048,6 +1067,7 @@ class DungeonMaster:
         *,
         cancel_event: threading.Event | None = None,
         speaker: str | None = None,
+        defer_commit: bool = False,
     ):
         """Stream phase 1 narration, pausing before any ``[ROLL: ...]`` tag.
 
@@ -1085,6 +1105,7 @@ class DungeonMaster:
 
         self._last_stream_interrupted = False
         self._pending_roll_requests = []
+        self._deferred_commit = None
 
         emitted_parts: list[str] = []
         tail_parts: list[str] = []
@@ -1150,6 +1171,9 @@ class DungeonMaster:
                 self._pending_session_msgs = session_msgs
                 self._pending_speaker = speaker
                 self._pending_roll_requests = roll_requests
+            elif defer_commit:
+                self._clear_pending_turn()
+                self._deferred_commit = (player_input, emitted_text, speaker, [])
             else:
                 self._clear_pending_turn()
                 await self._commit_turn(
@@ -1166,6 +1190,7 @@ class DungeonMaster:
         *,
         cancel_event: threading.Event | None = None,
         speaker: str | None = None,
+        defer_commit: bool = False,
     ):
         """Stream phase 2 outcome narration for the supplied *roll_results*.
 
@@ -1177,6 +1202,7 @@ class DungeonMaster:
         first_response = self._pending_first_response or ""
         resolved_speaker = speaker if speaker is not None else self._pending_speaker
         self._clear_pending_turn()
+        self._deferred_commit = None
 
         messages = self._build_second_pass_messages(
             player_input,
@@ -1208,12 +1234,21 @@ class DungeonMaster:
             if not completed_loop:
                 interrupted = True
             self._last_stream_interrupted = interrupted
-            await self._commit_turn(
-                player_input,
-                "".join(emitted_parts),
-                speaker=resolved_speaker,
-                roll_results=roll_results,
-            )
+            emitted_text = "".join(emitted_parts)
+            if defer_commit:
+                self._deferred_commit = (
+                    player_input,
+                    emitted_text,
+                    resolved_speaker,
+                    roll_results,
+                )
+            else:
+                await self._commit_turn(
+                    player_input,
+                    emitted_text,
+                    speaker=resolved_speaker,
+                    roll_results=roll_results,
+                )
 
     @staticmethod
     def _split_safe_text(

@@ -34,7 +34,6 @@ import logging
 import queue
 import re
 import threading
-import time
 from typing import TYPE_CHECKING, Optional
 
 from rich.console import Console
@@ -44,6 +43,7 @@ if TYPE_CHECKING:
     import numpy as np
 
     from src.config import Settings
+    from src.dice.die import RollRequest, RollResult
     from src.dm.dungeon_master import DungeonMaster
     from src.dm.memory.manager import MemoryManager
     from src.rules.loader import RulesReference
@@ -341,12 +341,17 @@ class SentenceStreamer:
         tts: Optional[KokoroTTS],
         speak: bool = True,
         display: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         self._tts = tts
         self._speak = speak and tts is not None
         self._display = display
+        self._cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self._acc = SentenceAccumulator()
         self.dispatched: list[str] = []
+        self._delivered_parts: list[str] = []
+        self._lock = threading.Lock()
+        self._cancelled = False
 
         self._synth_q: "queue.Queue[Optional[str]]" = queue.Queue()
         self._play_q: "queue.Queue[Optional[tuple]]" = queue.Queue()
@@ -356,23 +361,75 @@ class SentenceStreamer:
         self._synth_thread.start()
         self._play_thread.start()
 
+    @property
+    def interrupted(self) -> bool:
+        """True once playback has been cancelled."""
+        return self._cancel_event.is_set()
+
+    @property
+    def delivered_text(self) -> str:
+        """Text actually spoken/displayed (excluding queued/cancelled tail)."""
+        with self._lock:
+            return " ".join(p for p in self._delivered_parts if p).strip()
+
+    def _record_delivered(self, text: str) -> None:
+        cleaned = text.strip()
+        if cleaned:
+            with self._lock:
+                self._delivered_parts.append(cleaned)
+
     # -- producer side ----------------------------------------------------
 
     def feed(self, chunk: str) -> None:
         """Add a streamed token chunk; dispatch any newly-completed sentences."""
+        if self._cancel_event.is_set():
+            return
         for sentence in self._acc.push(chunk):
+            if self._cancel_event.is_set():
+                return
             self._dispatch(sentence)
 
     def finish(self) -> None:
         """Flush the trailing sentence and block until playback completes."""
+        if self._cancel_event.is_set():
+            self.cancel()
+            return
         for sentence in self._acc.flush():
+            if self._cancel_event.is_set():
+                self.cancel()
+                return
             self._dispatch(sentence)
         self._synth_q.put(None)  # signal end-of-stream to the synth worker
-        self._play_thread.join()
+        while self._play_thread.is_alive():
+            if self._cancel_event.is_set():
+                self.cancel()
+                return
+            self._play_thread.join(timeout=0.03)
+
+    def cancel(self) -> None:
+        """Halt synthesis and audio playback promptly (idempotent)."""
+        self._cancel_event.set()
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+        try:
+            self._stop_audio()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Audio stop ignored: %s", exc)
+        for q in (self._synth_q, self._play_q):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            q.put(None)
+        self._synth_thread.join(timeout=1.0)
+        self._play_thread.join(timeout=1.0)
 
     def _dispatch(self, sentence: str) -> None:
         sentence = sentence.strip()
-        if not sentence:
+        if not sentence or self._cancel_event.is_set():
             return
         self.dispatched.append(sentence)
         self._synth_q.put(sentence)
@@ -381,8 +438,14 @@ class SentenceStreamer:
 
     def _synth_worker(self) -> None:
         while True:
-            sentence = self._synth_q.get()
-            if sentence is None:
+            if self._cancel_event.is_set():
+                self._play_q.put(None)
+                return
+            try:
+                sentence = self._synth_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if sentence is None or self._cancel_event.is_set():
                 self._play_q.put(None)  # propagate end-of-stream
                 return
             samples = None
@@ -395,12 +458,20 @@ class SentenceStreamer:
                     except Exception as exc:  # noqa: BLE001
                         log.warning("TTS synthesis failed: %s", exc)
                         samples, sample_rate = None, 0
+            if self._cancel_event.is_set():
+                self._play_q.put(None)
+                return
             self._play_q.put((sentence, samples, sample_rate))
 
     def _play_worker(self) -> None:
         while True:
-            item = self._play_q.get()
-            if item is None:
+            if self._cancel_event.is_set():
+                return
+            try:
+                item = self._play_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None or self._cancel_event.is_set():
                 return
             sentence, samples, sample_rate = item
             duration = 0.0
@@ -410,8 +481,14 @@ class SentenceStreamer:
 
             if self._display:
                 self._reveal_text(sentence, duration)
+            elif not self._cancel_event.is_set():
+                if duration > 0:
+                    self._wait_audio()
+                if not self._cancel_event.is_set():
+                    self._record_delivered(sentence)
+                continue
 
-            if duration > 0:
+            if duration > 0 and not self._cancel_event.is_set():
                 self._wait_audio()
 
     # -- audio / display primitives (overridable for tests) ---------------
@@ -426,17 +503,39 @@ class SentenceStreamer:
 
         sd.wait()
 
+    def _stop_audio(self) -> None:
+        if not self._speak:
+            return
+        import sounddevice as sd  # noqa: PLC0415
+
+        sd.stop()
+
     def _reveal_text(self, sentence: str, duration: float) -> None:
         """Print *sentence* character by character over *duration* seconds."""
+        if self._cancel_event.is_set():
+            return
         if duration <= 0 or not self._speak:
             console.print(sentence, style="green", markup=False, highlight=False)
+            self._record_delivered(sentence)
             return
 
         delay = duration / max(1, len(sentence))
+        revealed: list[str] = []
         for ch in sentence:
+            if self._cancel_event.is_set():
+                break
             console.print(ch, end="", style="green", markup=False, highlight=False)
-            time.sleep(delay)
-        console.print(" ", end="", markup=False, highlight=False)
+            revealed.append(ch)
+            if self._cancel_event.wait(delay):
+                try:
+                    self._stop_audio()
+                except Exception:  # noqa: BLE001
+                    pass
+                break
+        if revealed:
+            self._record_delivered("".join(revealed))
+        if not self._cancel_event.is_set():
+            console.print(" ", end="", markup=False, highlight=False)
 
 
 # ---------------------------------------------------------------------------
@@ -487,8 +586,13 @@ async def run_voice_session(
     try:
         while True:
             console.print()
+            actor = (
+                dm.active_character.name
+                if len(characters) > 1
+                else "You"
+            )
             typed = console.input(
-                "[bold cyan]You[/bold cyan] [dim](Enter = speak)[/dim]: "
+                f"[bold cyan]{actor}[/bold cyan] [dim](Enter = speak)[/dim]: "
             ).strip()
 
             if typed:
@@ -542,6 +646,12 @@ async def run_voice_session(
             if lower.startswith("/roll "):
                 cli._cmd_roll(raw[6:].strip())
                 continue
+            if lower == "/party":
+                cli._cmd_party(dm, characters)
+                continue
+            if lower.startswith("/party "):
+                cli._cmd_party(dm, characters, raw[7:].strip())
+                continue
             if lower == "/personality":
                 cli._cmd_personality(dm)
                 continue
@@ -573,8 +683,15 @@ async def run_voice_session(
                     console.print("[red]Full reset complete.[/red]")
                 continue
 
-            # --- Normal turn: stream + speak sentence by sentence ----------
-            await _stream_and_speak(dm, raw, tts)
+            # --- Normal turn: speaker attribution + two-phase stream + speak ---
+            if len(characters) > 1:
+                speaker_char, action = cli.parse_speaker(raw, characters)
+                if speaker_char is not None:
+                    dm.set_active_character(characters.index(speaker_char))
+                speaker = dm.active_character.name
+            else:
+                action, speaker = raw, None
+            await _stream_and_speak(dm, action, tts, speaker=speaker)
 
     except KeyboardInterrupt:
         console.print()
@@ -587,30 +704,131 @@ async def run_voice_session(
     console.print(Rule("[dim]Session ended.[/dim]", style="dim"))
 
 
-async def _stream_and_speak(dm: "DungeonMaster", player_input: str, tts: KokoroTTS) -> None:
-    """Stream the DM response, speaking each sentence as it completes."""
+def format_roll_for_speech(result: "RollResult") -> str:
+    """Format a dice roll outcome as a concise spoken sentence."""
+    label = result.label.strip().title() if result.label else "Roll"
+    if result.is_critical_success:
+        return f"{label} roll: {result.total}, critical success!"
+    if result.is_critical_failure:
+        return f"{label} roll: {result.total}, critical failure!"
+    return f"{label} roll: {result.total}."
+
+
+def _prompt_voice_rolls(
+    roll_requests: "list[RollRequest]",
+    tts: KokoroTTS,
+) -> "list[RollResult]":
+    """Prompt for requested rolls, display cards, and speak the outcomes."""
+    from src.interface import cli  # noqa: PLC0415
+
+    results = cli.prompt_player_rolls(roll_requests)
+    if results:
+        summary = " ".join(format_roll_for_speech(r) for r in results)
+        _speak_text(summary, tts)
+    return results
+
+
+async def _run_spoken_stream(
+    stream_factory,
+    tts: KokoroTTS,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, bool]:
+    """Stream tokens through :class:`SentenceStreamer` with keypress barge-in."""
+    from src.interface import cli  # noqa: PLC0415
+
+    with cli._InterruptWatcher(cancel_event) as ev:
+        streamer = SentenceStreamer(tts, speak=True, display=True, cancel_event=ev)
+        try:
+            async for chunk in stream_factory(ev):
+                if ev.is_set():
+                    break
+                streamer.feed(chunk)
+        finally:
+            if ev.is_set():
+                streamer.cancel()
+            else:
+                streamer.finish()
+            console.print()
+        return streamer.delivered_text, ev.is_set()
+
+
+async def _stream_and_speak(
+    dm: "DungeonMaster",
+    player_input: str,
+    tts: KokoroTTS,
+    *,
+    speaker: str | None = None,
+    first_pass_cancel: threading.Event | None = None,
+    second_pass_cancel: threading.Event | None = None,
+) -> bool:
+    """Stream a turn with two-phase dice rolling, keypress barge-in, and TTS.
+
+    Returns ``True`` if either streaming pass was interrupted.
+    """
     console.print()
     console.print("[bold green]Dungeon Master[/bold green]")
-    streamer = SentenceStreamer(tts, speak=True, display=True)
-    try:
-        async for chunk in dm.respond_stream(player_input):
-            streamer.feed(chunk)
-    finally:
-        streamer.finish()
+
+    delivered_p1, ev1_set = await _run_spoken_stream(
+        lambda ev: dm.stream_first_pass(
+            player_input, cancel_event=ev, speaker=speaker, defer_commit=True
+        ),
+        tts,
+        cancel_event=first_pass_cancel,
+    )
+    interrupted = bool(ev1_set or getattr(dm, "last_stream_interrupted", False))
+    pending_rolls = list(getattr(dm, "pending_roll_requests", []) or [])
+
+    if interrupted:
+        console.print("[dim]*[interrupted]*[/dim]")
+        if pending_rolls:
+            await dm.cancel_pending_rolls(delivered_text=delivered_p1)
+        else:
+            await dm.commit_streamed_turn(delivered_text=delivered_p1)
+        return True
+
+    if not pending_rolls:
+        await dm.commit_streamed_turn(delivered_text=delivered_p1)
+        return False
+
+    roll_results = _prompt_voice_rolls(pending_rolls, tts)
+
+    console.print()
+    console.print("[bold green]Dungeon Master[/bold green]")
+    delivered_p2, ev2_set = await _run_spoken_stream(
+        lambda ev: dm.stream_with_rolls(
+            player_input,
+            roll_results,
+            cancel_event=ev,
+            speaker=speaker,
+            defer_commit=True,
+        ),
+        tts,
+        cancel_event=second_pass_cancel,
+    )
+    interrupted2 = bool(ev2_set or getattr(dm, "last_stream_interrupted", False))
+    if interrupted2:
+        console.print("[dim]*[interrupted]*[/dim]")
+    await dm.commit_streamed_turn(delivered_text=delivered_p2)
+    return interrupted2
+
+
+def _speak_text(
+    text: str,
+    tts: KokoroTTS,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Speak a complete block of text (e.g. opening narration or roll summary)."""
+    from src.interface import cli  # noqa: PLC0415
+
+    console.print()
+    console.print("[bold green]Dungeon Master[/bold green]")
+    with cli._InterruptWatcher(cancel_event) as ev:
+        streamer = SentenceStreamer(tts, speak=True, display=True, cancel_event=ev)
+        streamer.feed(text)
+        if ev.is_set():
+            streamer.cancel()
+        else:
+            streamer.finish()
         console.print()
-
-    cli_rolls = dm.last_roll_results
-    if cli_rolls:
-        from src.interface import cli  # noqa: PLC0415
-
-        cli.print_roll_results(cli_rolls)
-
-
-def _speak_text(text: str, tts: KokoroTTS) -> None:
-    """Speak a complete block of text (e.g. the opening narration)."""
-    console.print()
-    console.print("[bold green]Dungeon Master[/bold green]")
-    streamer = SentenceStreamer(tts, speak=True, display=True)
-    streamer.feed(text)
-    streamer.finish()
-    console.print()

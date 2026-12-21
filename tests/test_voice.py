@@ -187,3 +187,303 @@ async def test_voice_session_speaks_resume_recap_and_calls_dm_full_reset(monkeyp
     assert spoken == ["**Previously on…**\n\nYou found the shrine."]
     dm.full_reset.assert_awaited_once()
     mem.full_reset.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Ticket #11 — two-phase dice, keypress barge-in, and party support
+# ---------------------------------------------------------------------------
+
+
+def _make_voice_dm(chunks_by_call: list, *, characters=None):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+    from src.dm.dungeon_master import DungeonMaster
+    from src.rules.loader import RulesReference
+
+    if characters is None:
+        characters = [
+            Character(
+                name="Aldric Stormblade",
+                character_class="Fighter",
+                level=3,
+                hit_points=28,
+                armor_class=16,
+                speed=30,
+                proficiency_bonus=2,
+                passive_perception=11,
+                ability_scores=AbilityScores(strength=16),
+                raw_markdown="",
+            ),
+            Character(
+                name="Mira",
+                character_class="Wizard",
+                level=3,
+                hit_points=18,
+                armor_class=12,
+                speed=30,
+                proficiency_bonus=2,
+                passive_perception=12,
+                ability_scores=AbilityScores(intelligence=16),
+                raw_markdown="",
+            ),
+        ]
+    campaign = ParsedCampaign(
+        summary="Voice test campaign",
+        characters=characters,
+        creatures=[],
+        scenes=["Scene 1"],
+        scene_titles=["Scene 1"],
+        raw_book="Scene 1",
+    )
+    rules = RulesReference(edition="5e", sections={"core": "core"})
+    mem = MagicMock()
+    mem.campaign_progress = 0
+    mem.turn_count = 0
+    mem.session_messages = MagicMock(return_value=[])
+    mem.record_turn = AsyncMock()
+    mem.get_context = AsyncMock(return_value="")
+    mem.flush_pending = AsyncMock()
+    mem.character_state = None
+    mem.memo_store = None
+
+    idx = 0
+
+    def _stream(_messages, **_kwargs):
+        nonlocal idx
+        seq = chunks_by_call[idx]
+        idx += 1
+        return seq() if callable(seq) else iter(seq)
+
+    llm = MagicMock()
+    llm.complete = MagicMock(return_value="Opening scene.")
+    llm.stream = MagicMock(side_effect=_stream)
+    llm.context_window = 4096
+    return DungeonMaster(llm=llm, campaign=campaign, rules=rules, memory=mem), mem
+
+
+def test_streamer_barge_in_stops_audio_and_tracks_delivered_text():
+    import threading
+    import time
+
+    import numpy as np
+
+    class _SlowFakeTTS:
+        sample_rate = 24_000
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def synthesize(self, text: str):
+            self.calls.append(text)
+            # 1 second clip so reveal takes real time and can be interrupted mid-sentence.
+            return np.zeros(24_000, dtype="float32"), self.sample_rate
+
+    stopped = threading.Event()
+    cancel_ev = threading.Event()
+    tts = _SlowFakeTTS()
+    streamer = SentenceStreamer(tts, speak=True, display=True, cancel_event=cancel_ev)
+    streamer._play_audio = lambda _samples, _sr: None  # type: ignore[assignment]
+    streamer._wait_audio = lambda: None  # type: ignore[assignment]
+    streamer._stop_audio = lambda: stopped.set()  # type: ignore[assignment]
+
+    streamer.feed("First sentence plays partially. Second sentence must never play. ")
+    # Give reveal a short moment to begin emitting characters, then barge in.
+    time.sleep(0.15)
+    t0 = time.monotonic()
+    streamer.cancel()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.8
+    assert streamer.interrupted is True
+    assert stopped.is_set()
+    assert "Second sentence" not in streamer.delivered_text
+    assert len(streamer.delivered_text) < len("First sentence plays partially.")
+
+
+async def test_voice_two_phase_dice_speaks_preroll_announces_roll_and_speaks_outcome(
+    monkeypatch,
+):
+    from src.dice.die import Die, RollResult
+    from src.interface import cli, voice
+
+    dm, mem = _make_voice_dm(
+        [
+            ["You lunge forward! [ROLL: attack 1d20+5] ignored"],
+            ["Your blade strikes true!"],
+        ]
+    )
+    spoken_sentences: list[str] = []
+
+    class _RecordingStreamer:
+        def __init__(self, _tts, speak=True, display=True, cancel_event=None):
+            self._buf = ""
+            self._parts: list[str] = []
+            self._cancel_event = cancel_event
+
+        def feed(self, chunk: str) -> None:
+            self._buf += chunk
+
+        def finish(self) -> None:
+            if self._buf.strip():
+                self._parts.append(self._buf.strip())
+                spoken_sentences.append(self._buf.strip())
+            self._buf = ""
+
+        def cancel(self) -> None:
+            self._buf = ""
+
+        @property
+        def delivered_text(self) -> str:
+            return " ".join(self._parts)
+
+    monkeypatch.setattr(voice, "SentenceStreamer", _RecordingStreamer)
+    monkeypatch.setattr(
+        cli,
+        "prompt_player_rolls",
+        lambda reqs: [
+            RollResult(die=Die.D20, rolls=[15], modifier=5, total=20, label=reqs[0].label)
+        ],
+    )
+
+    interrupted = await voice._stream_and_speak(
+        dm, "I attack the goblin!", _FakeTTS(), speaker="Mira"
+    )
+    assert interrupted is False
+    assert spoken_sentences[0] == "You lunge forward!"
+    assert "20" in spoken_sentences[1]
+    assert "critical" in spoken_sentences[1].lower() or "attack" in spoken_sentences[1].lower()
+    assert spoken_sentences[2] == "Your blade strikes true!"
+
+    rec_args = mem.record_turn.call_args[0]
+    assert rec_args[0] == "I attack the goblin!"
+    assert "Your blade strikes true!" in rec_args[1]
+    assert "[Rolls this turn: Attack 20]" in rec_args[1]
+    assert rec_args[3] == "Mira"
+
+
+async def test_voice_barge_in_pass1_skips_roll_prompt_and_records_only_delivered(monkeypatch):
+    import threading
+
+    from src.interface import cli, voice
+
+    dm, mem = _make_voice_dm([["First line. [ROLL: stealth 1d20+2]"]])
+    cancel_ev = threading.Event()
+
+    class _PartialStreamer:
+        def __init__(self, _tts, speak=True, display=True, cancel_event=None):
+            self._cancel_event = cancel_event
+
+        def feed(self, _chunk: str) -> None:
+            cancel_ev.set()
+
+        def finish(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+        @property
+        def delivered_text(self) -> str:
+            return "First"
+
+    monkeypatch.setattr(voice, "SentenceStreamer", _PartialStreamer)
+    monkeypatch.setattr(
+        cli,
+        "prompt_player_rolls",
+        lambda _reqs: (_ for _ in ()).throw(AssertionError("should not prompt after barge-in")),
+    )
+
+    interrupted = await voice._stream_and_speak(
+        dm, "I hide.", _FakeTTS(), first_pass_cancel=cancel_ev
+    )
+    assert interrupted is True
+    assert dm.pending_roll_requests == []
+    mem.record_turn.assert_called_once_with("I hide.", "First", 1, None)
+
+
+async def test_voice_barge_in_pass2_records_only_delivered_outcome(monkeypatch):
+    import threading
+
+    from src.dice.die import Die, RollResult
+    from src.interface import cli, voice
+
+    dm, mem = _make_voice_dm(
+        [
+            ["Brace yourself! [ROLL: save 1d20+2]"],
+            ["You stumble back but survive the blast!"],
+        ]
+    )
+    cancel_ev2 = threading.Event()
+    calls = {"n": 0}
+
+    class _Pass2InterruptStreamer:
+        def __init__(self, _tts, speak=True, display=True, cancel_event=None):
+            calls["n"] += 1
+            self._is_pass2 = calls["n"] == 3  # 1: pass1, 2: roll announce, 3: pass2
+            self._text = ""
+
+        def feed(self, chunk: str) -> None:
+            if self._is_pass2:
+                self._text = "You stumble"
+                cancel_ev2.set()
+            else:
+                self._text += chunk
+
+        def finish(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+        @property
+        def delivered_text(self) -> str:
+            return self._text.strip()
+
+    monkeypatch.setattr(voice, "SentenceStreamer", _Pass2InterruptStreamer)
+    monkeypatch.setattr(
+        cli,
+        "prompt_player_rolls",
+        lambda reqs: [RollResult(die=Die.D20, rolls=[], modifier=2, total=14, label=reqs[0].label)],
+    )
+
+    interrupted = await voice._stream_and_speak(
+        dm, "I duck.", _FakeTTS(), second_pass_cancel=cancel_ev2
+    )
+    assert interrupted is True
+    recorded = mem.record_turn.call_args[0][1]
+    assert recorded.startswith("You stumble")
+    assert "survive the blast" not in recorded
+    assert "[Rolls this turn: Save 14]" in recorded
+
+
+async def test_voice_session_supports_party_commands_and_speaker_prefix(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.interface import voice
+
+    dm, mem = _make_voice_dm([["Mira hears the whisper."], ["Aldric guards the door."]])
+    dm.start_campaign = AsyncMock(return_value="The party arrives.")
+    dm.end_session = AsyncMock()
+
+    monkeypatch.setattr(voice, "_speak_text", lambda *_a, **_kw: None)
+    seen_calls: list[tuple[str, str | None]] = []
+
+    async def _fake_stream(dm_obj, player_input, _tts, *, speaker=None, **_kw):
+        seen_calls.append((player_input, speaker))
+        async for _ in dm_obj.stream_first_pass(player_input, speaker=speaker):
+            pass
+        return False
+
+    monkeypatch.setattr(voice, "_stream_and_speak", _fake_stream)
+
+    inputs = iter(["/party", "/party Mira", "I listen.", "Aldric: I bar the door.", "/quit"])
+    monkeypatch.setattr(voice.console, "input", lambda *_a, **_kw: next(inputs))
+
+    await voice.run_voice_session(dm, mem, MagicMock(), MagicMock())
+    assert seen_calls == [
+        ("I listen.", "Mira"),
+        ("I bar the door.", "Aldric Stormblade"),
+    ]
+    assert dm.active_character.name == "Aldric Stormblade"
+
