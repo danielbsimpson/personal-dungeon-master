@@ -566,3 +566,453 @@ def test_command_fullreset_uses_dm_full_reset(session_client):
     assert resp.json()["command"] == "fullreset"
     assert session.started is False
     session.dm.full_reset.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Ticket #10 — non-blocking streaming, two-phase dice, offline & markdown
+# ---------------------------------------------------------------------------
+
+
+def _make_real_dm_session(chunks_by_call: list, *, session_id: str = "real-dm-sid"):
+    """Build a SessionState backed by a real DungeonMaster and scripted LLM."""
+    from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+    from src.dm.dungeon_master import DungeonMaster
+    from src.interface.web import SessionState
+    from src.rules.loader import RulesReference
+
+    char = Character(
+        name="Aldric",
+        character_class="Fighter",
+        level=3,
+        hit_points=28,
+        armor_class=16,
+        speed=30,
+        proficiency_bonus=2,
+        passive_perception=11,
+        ability_scores=AbilityScores(strength=16, dexterity=12, constitution=14),
+        raw_markdown="",
+    )
+    campaign = ParsedCampaign(
+        summary="Test adventure",
+        characters=[char],
+        creatures=[],
+        scenes=["Scene 1"],
+        scene_titles=["Scene 1"],
+        raw_book="Scene 1",
+    )
+    rules = RulesReference(edition="5e", sections={"core": "core"})
+
+    memory = MagicMock()
+    memory.campaign_progress = 0
+    memory.turn_count = 0
+    memory.session_messages = MagicMock(return_value=[])
+    memory.record_turn = AsyncMock()
+    memory.get_context = AsyncMock(return_value="")
+    memory.flush_pending = AsyncMock()
+    memory.is_degraded = False
+    memory.health_issues = {}
+    memory.consume_health_warnings = MagicMock(return_value=[])
+    memory.character_state = None
+    memory.memo_store = None
+
+    call_idx = 0
+
+    def _stream(_messages, **_kwargs):
+        nonlocal call_idx
+        item = chunks_by_call[call_idx]
+        call_idx += 1
+        return item() if callable(item) else iter(item)
+
+    llm = MagicMock()
+    llm.complete = MagicMock(return_value="You stand in a quiet tavern.")
+    llm.stream = MagicMock(side_effect=_stream)
+    llm.context_window = 4096
+
+    dm = DungeonMaster(llm=llm, campaign=campaign, rules=rules, memory=memory)
+    session = SessionState(dm=dm, memory=memory, campaign=campaign, rules=rules, started=True)
+    return session, session_id
+
+
+def test_websocket_interrupts_slow_blocking_stream_promptly():
+    import time
+
+    from src.interface.web import _sessions, app
+
+    def _slow_gen():
+        yield "The goblin lunges "
+        time.sleep(3.0)
+        yield "and hits you!"
+
+    session, sid = _make_real_dm_session([_slow_gen], session_id="slow-interrupt-sid")
+    _sessions[sid] = session
+
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                assert ws.receive_json()["type"] == "state"
+
+                ws.send_json({"type": "message", "content": "I dodge."})
+                first = ws.receive_json()
+                assert first == {"type": "token", "content": "The goblin lunges "}
+
+                t0 = time.monotonic()
+                ws.send_json({"type": "interrupt"})
+                events = []
+                while True:
+                    evt = ws.receive_json()
+                    events.append(evt)
+                    if evt["type"] == "done":
+                        break
+                elapsed = time.monotonic() - t0
+
+                assert elapsed < 0.8
+                assert any(e["type"] == "interrupted" for e in events)
+                assert all("hits you" not in e.get("content", "") for e in events)
+    finally:
+        _sessions.pop(sid, None)
+
+
+def test_websocket_two_phase_dice_digital_and_physical_flows():
+    from src.interface.web import _sessions, app
+
+    # Digital roll
+    session, sid = _make_real_dm_session(
+        [
+            ["You swing! [ROLL: attack 1d20+5]"],
+            ["Your blade ", "strikes true!"],
+        ],
+        session_id="two-phase-digital-sid",
+    )
+    _sessions[sid] = session
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                assert ws.receive_json()["type"] == "state"
+
+                ws.send_json({"type": "message", "content": "I attack!"})
+                assert ws.receive_json() == {"type": "token", "content": "You swing! "}
+                req_msg = ws.receive_json()
+                assert req_msg["type"] == "roll_request"
+                assert len(req_msg["rolls"]) == 1
+                assert req_msg["rolls"][0]["label"] == "attack"
+                assert req_msg["rolls"][0]["expression"] == "1d20+5"
+
+                ws.send_json({"type": "roll_response", "rolls": [{"mode": "digital"}]})
+                roll_msg = ws.receive_json()
+                assert roll_msg["type"] == "roll"
+                assert roll_msg["result"]["label"] == "attack"
+                assert len(roll_msg["result"]["rolls"]) == 1
+
+                tokens = []
+                while True:
+                    evt = ws.receive_json()
+                    if evt["type"] == "token":
+                        tokens.append(evt["content"])
+                    elif evt["type"] == "done":
+                        break
+                assert "".join(tokens) == "Your blade strikes true!"
+    finally:
+        _sessions.pop(sid, None)
+
+    # Physical total + invalid input recovery
+    session2, sid2 = _make_real_dm_session(
+        [
+            ["Sneak past! [ROLL: stealth 1d20+2]"],
+            ["You vanish into shadow."],
+        ],
+        session_id="two-phase-physical-sid",
+    )
+    _sessions[sid2] = session2
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid2}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                assert ws.receive_json()["type"] == "state"
+
+                ws.send_json({"type": "message", "content": "I sneak."})
+                assert ws.receive_json() == {"type": "token", "content": "Sneak past! "}
+                assert ws.receive_json()["type"] == "roll_request"
+
+                # Invalid physical total sends error and keeps awaiting a valid roll_response.
+                ws.send_json(
+                    {"type": "roll_response", "rolls": [{"mode": "physical", "total": "abc"}]}
+                )
+                err = ws.receive_json()
+                assert err["type"] == "error"
+
+                ws.send_json(
+                    {"type": "roll_response", "rolls": [{"mode": "physical", "total": 18}]}
+                )
+                roll_msg = ws.receive_json()
+                assert roll_msg["type"] == "roll"
+                assert roll_msg["result"]["total"] == 18
+                assert roll_msg["result"]["rolls"] == []
+
+                tokens = []
+                while True:
+                    evt = ws.receive_json()
+                    if evt["type"] == "token":
+                        tokens.append(evt["content"])
+                    elif evt["type"] == "done":
+                        break
+                assert "".join(tokens) == "You vanish into shadow."
+    finally:
+        _sessions.pop(sid2, None)
+
+
+def test_websocket_interrupt_during_roll_request_cancels_pending_rolls():
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_real_dm_session(
+        [["Steady yourself! [ROLL: save 1d20+1]"]],
+        session_id="interrupt-during-roll-sid",
+    )
+    _sessions[sid] = session
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                assert ws.receive_json()["type"] == "state"
+
+                ws.send_json({"type": "message", "content": "I brace."})
+                assert ws.receive_json() == {"type": "token", "content": "Steady yourself! "}
+                assert ws.receive_json()["type"] == "roll_request"
+
+                ws.send_json({"type": "interrupt"})
+                events = []
+                while True:
+                    evt = ws.receive_json()
+                    events.append(evt)
+                    if evt["type"] == "done":
+                        break
+                assert any(e["type"] == "interrupted" for e in events)
+                assert session.dm.pending_roll_requests == []
+    finally:
+        _sessions.pop(sid, None)
+
+
+def _run_node(script: str) -> str:
+    import subprocess
+    from pathlib import Path
+
+    app_js = (Path(__file__).resolve().parent.parent / "src" / "interface" / "static" / "app.js")
+    proc = subprocess.run(
+        ["node", "-e", script, str(app_js)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    return proc.stdout.strip()
+
+
+def test_frontend_markdown_renders_separate_bullet_lists_distinctly():
+    import json
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appPath = process.argv[1];
+const code = fs.readFileSync(appPath, 'utf8');
+const mod = { exports: {} };
+const sandbox = { module: mod, exports: mod.exports, console };
+vm.runInNewContext(code, sandbox);
+const md = [
+  'First list:',
+  '- Alpha',
+  '- Beta',
+  '',
+  'Middle paragraph stays a paragraph.',
+  '',
+  '- Gamma',
+  '- Delta',
+].join('\n');
+const html = mod.exports.renderMarkdown(md);
+console.log(JSON.stringify({ html }));
+"""
+    out = json.loads(_run_node(script))
+    html = out["html"]
+    assert html.count("<ul>") == 2
+    assert html.count("</ul>") == 2
+    assert "<p>Middle paragraph stays a paragraph.</p>" in html
+
+
+def test_frontend_offline_avatar_fallback_without_three_or_gsap():
+    import json
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appPath = process.argv[1];
+const code = fs.readFileSync(appPath, 'utf8');
+const mod = { exports: {} };
+const sandbox = {
+  module: mod,
+  exports: mod.exports,
+  console,
+  THREE: undefined,
+  gsap: undefined,
+  devicePixelRatio: 1,
+};
+vm.runInNewContext(code, sandbox);
+const fakeCtx = {
+  ops: [],
+  clearRect() { this.ops.push('clear'); },
+  createRadialGradient() { return { addColorStop() {} }; },
+  fillRect() { this.ops.push('rect'); },
+  beginPath() {},
+  arc() {},
+  fill() {},
+  stroke() {},
+  fillText(t) { this.ops.push('text:' + t); },
+  save() {},
+  restore() {},
+};
+const fakeCanvas = {
+  width: 0,
+  height: 0,
+  offsetWidth: 180,
+  offsetHeight: 200,
+  classList: { add() {}, remove() {} },
+  getContext(type) { return type === '2d' ? fakeCtx : null; },
+};
+const avatar = mod.exports.createDmAvatar(fakeCanvas, { name: 'The Sage' });
+avatar.switchPersonality({ name: 'The Warden' });
+avatar.destroy();
+console.log(JSON.stringify({ ok: Boolean(avatar), ops: fakeCtx.ops }));
+"""
+    out = json.loads(_run_node(script))
+    assert out["ok"] is True
+    assert len(out["ops"]) > 0
+    assert any("clear" == op for op in out["ops"])
+
+
+def test_index_html_defers_cdn_scripts_for_offline_safety():
+    from pathlib import Path
+
+    html = (
+        Path(__file__).resolve().parent.parent / "src" / "interface" / "static" / "index.html"
+    ).read_text(encoding="utf-8")
+    for needle in ("three.min.js", "gsap.min.js", "/static/app.js"):
+        line = next(ln for ln in html.splitlines() if needle in ln)
+        assert "defer" in line
+
+
+def test_frontend_submit_locks_input_shows_thinking_and_prevents_double_submit():
+    import json
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appPath = process.argv[1];
+const code = fs.readFileSync(appPath, 'utf8');
+
+const makeEl = (tag = 'div', id = '') => {
+  const classes = new Set();
+  const children = [];
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    value: '',
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    style: {},
+    dataset: {},
+    scrollHeight: 100,
+    scrollTop: 0,
+    parentNode: null,
+    children,
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener() {},
+    setAttribute() {},
+    focus() {},
+    appendChild(child) { child.parentNode = this; children.push(child); return child; },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) { children.splice(idx, 1); child.parentNode = null; }
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+  return el;
+};
+
+const els = {
+  'chat-log': makeEl('div', 'chat-log'),
+  'player-input': makeEl('textarea', 'player-input'),
+  'send-btn': makeEl('button', 'send-btn'),
+  'interrupt-btn': makeEl('button', 'interrupt-btn'),
+};
+const sent = [];
+const mod = { exports: {} };
+const sandbox = {
+  module: mod,
+  exports: mod.exports,
+  console,
+  WebSocket: { OPEN: 1 },
+  document: {
+    getElementById: id => els[id] || null,
+    createElement: tag => makeEl(tag),
+    querySelectorAll: () => [],
+  },
+};
+vm.runInNewContext(code, sandbox);
+mod.exports.state.ws = { readyState: 1, send: data => sent.push(JSON.parse(data)) };
+
+els['player-input'].value = 'I inspect the door.';
+mod.exports.sendMessage();
+const afterFirstSend = {
+  disabled: els['player-input'].disabled,
+  sendDisabled: els['send-btn'].disabled,
+  pending: mod.exports.state.pending,
+  hasThinking: els['chat-log'].children.some(c => (c.className || '').includes('msg-thinking')),
+  sentCount: sent.length,
+};
+
+// Attempt duplicate submit while thinking
+els['player-input'].value = 'Duplicate click!';
+mod.exports.sendMessage();
+const afterDuplicate = {
+  sentCount: sent.length,
+  pending: mod.exports.state.pending,
+};
+
+mod.exports.finishStreaming();
+const afterDone = {
+  disabled: els['player-input'].disabled,
+  sendDisabled: els['send-btn'].disabled,
+  pending: mod.exports.state.pending,
+  hasThinking: els['chat-log'].children.some(c => (c.className || '').includes('msg-thinking')),
+};
+
+console.log(JSON.stringify({ afterFirstSend, afterDuplicate, afterDone }));
+"""
+    out = json.loads(_run_node(script))
+    assert out["afterFirstSend"] == {
+        "disabled": True,
+        "sendDisabled": True,
+        "pending": True,
+        "hasThinking": True,
+        "sentCount": 1,
+    }
+    assert out["afterDuplicate"] == {"sentCount": 1, "pending": True}
+    assert out["afterDone"] == {
+        "disabled": False,
+        "sendDisabled": False,
+        "pending": False,
+        "hasThinking": False,
+    }
+
+

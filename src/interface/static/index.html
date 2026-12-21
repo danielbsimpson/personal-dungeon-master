@@ -47,6 +47,7 @@
     <!-- Left sidebar — DM avatar -->
     <aside id="avatar-panel">
       <canvas id="dm-canvas"></canvas>
+      <div id="avatar-fallback" class="hidden" aria-hidden="true"></div>
       <div id="personality-label"></div>
       <button id="switch-personality-btn" class="btn-ghost" title="Switch DM personality">
         ⚙ Switch DM
@@ -117,9 +118,9 @@
     </div>
   </div>
 
-  <!-- Three.js + GSAP (CDN — loaded last so canvas is in DOM) -->
-  <script src="https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
-  <script src="/static/app.js"></script>
+  <!-- Three.js + GSAP (CDN — deferred so offline failures never block startup) -->
+  <script defer src="https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
+  <script defer src="/static/app.js"></script>
 </body>
 </html>

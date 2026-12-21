@@ -1188,6 +1188,72 @@ class TestStreamingTwoPhase:
         assert recorded == "Start "
         assert "[ROLL:" not in recorded
 
+    async def test_slow_blocking_stream_does_not_block_event_loop_and_cancels_promptly(self):
+        import asyncio
+        import threading
+        import time
+
+        cancel_event = threading.Event()
+        first_chunk_seen = asyncio.Event()
+        ticks = 0
+        stop_ticker = asyncio.Event()
+
+        def _slow_stream(_messages, **_kwargs):
+            yield "Opening "
+            # Simulate a 3-second blocking token gap in local inference.
+            time.sleep(3.0)
+            yield "late token"
+
+        dm = self._make_dm([])
+        dm._llm.stream = MagicMock(side_effect=_slow_stream)
+
+        async def _ticker():
+            nonlocal ticks
+            while not stop_ticker.is_set():
+                ticks += 1
+                await asyncio.sleep(0.02)
+
+        async def _consume():
+            out = []
+            async for chunk in dm.stream_first_pass("wait", cancel_event=cancel_event):
+                out.append(chunk)
+                first_chunk_seen.set()
+            return out
+
+        ticker_task = asyncio.create_task(_ticker())
+        consume_task = asyncio.create_task(_consume())
+
+        await asyncio.wait_for(first_chunk_seen.wait(), timeout=1.0)
+        ticks_before = ticks
+        await asyncio.sleep(0.1)
+        assert ticks > ticks_before, "event loop was blocked during LLM stream gap"
+
+        start_cancel = time.monotonic()
+        cancel_event.set()
+        emitted = await asyncio.wait_for(consume_task, timeout=1.0)
+        elapsed = time.monotonic() - start_cancel
+        stop_ticker.set()
+        await ticker_task
+
+        assert elapsed < 0.5
+        assert "".join(emitted) == "Opening "
+        assert dm.last_stream_interrupted is True
+        dm._memory.record_turn.assert_called_once_with("wait", "Opening ", 1, None)
+
+    async def test_cancel_pending_rolls_commits_emitted_preroll_and_clears_state(self):
+        dm = self._make_dm(["Raise your shield! [ROLL: save 1d20+2] ignored"])
+        emitted = [c async for c in dm.stream_first_pass("I brace.", speaker="Aldric")]
+        assert "".join(emitted) == "Raise your shield! "
+        assert len(dm.pending_roll_requests) == 1
+
+        await dm.cancel_pending_rolls()
+
+        assert dm.pending_roll_requests == []
+        assert dm.last_stream_interrupted is True
+        dm._memory.record_turn.assert_called_once_with(
+            "I brace.", "Raise your shield! ", 1, "Aldric"
+        )
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TestSessionResumeAndReset (Ticket #9)

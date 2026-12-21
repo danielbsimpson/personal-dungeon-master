@@ -14,17 +14,19 @@ WebSocket message contract
 --------------------------
 Client → Server::
 
-    {"type": "message",   "content": "..."}   # player turn
-    {"type": "interrupt"}                      # cancel current stream
+    {"type": "message",       "content": "..."}      # player turn
+    {"type": "roll_response", "rolls":   [...]}      # digital/physical roll results
+    {"type": "interrupt"}                             # cancel current stream
 
 Server → Client::
 
-    {"type": "opening",    "content": "..."}   # first DM narration (on connect)
-    {"type": "token",      "content": "..."}   # one streamed token
-    {"type": "roll",       "result":  {...}}   # dice roll panel data
-    {"type": "interrupted"}                    # stream was cancelled
-    {"type": "done"}                           # stream complete
-    {"type": "error",      "message": "..."}   # something went wrong
+    {"type": "opening",       "content": "..."}      # first DM narration (on connect)
+    {"type": "token",         "content": "..."}      # one streamed token
+    {"type": "roll_request",  "rolls":   [...]}      # interactive dice prompt
+    {"type": "roll",          "result":  {...}}      # dice roll panel data
+    {"type": "interrupted"}                           # stream was cancelled
+    {"type": "done"}                                  # stream complete
+    {"type": "error",         "message": "..."}      # something went wrong
 
 Run via ``src/main.py --interface web`` (adds ``--host``/``--port`` flags).
 """
@@ -49,6 +51,8 @@ from src.campaign.loader import enrich_campaign, load_campaigns
 from src.campaign.parser import ParsedCampaign, parse_campaign
 from src.config import Settings
 from src.config import settings as _default_settings
+from src.dice.die import RollRequest, RollResult
+from src.dice.roller import roll as roll_dice
 from src.dm.dungeon_master import DungeonMaster
 from src.dm.memory.character_state import CharacterLiveState, effective_inventory
 from src.dm.memory.manager import MemoryManager
@@ -522,55 +526,168 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
             log.warning("Session-end memory update failed: %s", exc)
 
 
+async def _stream_with_interrupt(
+    websocket: WebSocket,
+    stream_gen,
+    msg_queue: asyncio.Queue[dict | None],
+    cancel_event: threading.Event,
+) -> bool:
+    """Drain *stream_gen* to *websocket* while watching *msg_queue* for interrupts.
+
+    Returns ``True`` if the client disconnected (``None`` received on queue).
+    """
+    disconnected = False
+
+    async def _watch_interrupts() -> None:
+        nonlocal disconnected
+        while not cancel_event.is_set():
+            try:
+                msg = await asyncio.wait_for(msg_queue.get(), timeout=0.05)
+            except asyncio.TimeoutError:
+                continue
+            if msg is None:
+                disconnected = True
+                cancel_event.set()
+                return
+            if msg.get("type") == "interrupt":
+                cancel_event.set()
+                return
+            await msg_queue.put(msg)
+
+    interrupt_task = asyncio.create_task(_watch_interrupts())
+    try:
+        async for chunk in stream_gen:
+            if chunk == "\n\n*[interrupted]*":
+                await websocket.send_json({"type": "interrupted"})
+            else:
+                await websocket.send_json({"type": "token", "content": chunk})
+    finally:
+        cancel_event.set()
+        interrupt_task.cancel()
+        try:
+            await interrupt_task
+        except asyncio.CancelledError:
+            pass
+    return disconnected
+
+
 async def _stream_response(
     websocket: WebSocket,
     session: SessionState,
     player_input: str,
     msg_queue: asyncio.Queue[dict | None],
     last_degraded: bool = False,
+    *,
+    speaker: str | None = None,
 ) -> bool:
     """
-    Stream a single DM response over the WebSocket.
+    Stream a single DM response over the WebSocket using two-phase dice flow.
 
-    Runs ``respond_stream()`` while a background task watches for an
-    ``{"type": "interrupt"}`` message in the queue.  Roll results are
-    sent after the stream finishes, followed by ``{"type": "done"}``.
+    Runs ``stream_first_pass()`` while watching for ``{"type": "interrupt"}``.
+    If the DM requests dice rolls, sends ``{"type": "roll_request", ...}``,
+    waits for ``{"type": "roll_response", ...}`` (or interrupt/disconnect),
+    emits each resolved ``{"type": "roll", ...}`` card, and streams phase 2
+    via ``stream_with_rolls()``.
     """
-    cancel_event = threading.Event()
-
-    async def _watch_interrupts() -> None:
-        while not cancel_event.is_set():
-            try:
-                msg = await asyncio.wait_for(msg_queue.get(), timeout=0.05)
-            except asyncio.TimeoutError:
-                continue
-            if msg is None or msg.get("type") == "interrupt":
-                cancel_event.set()
-                return
-            # Re-queue non-interrupt messages (shouldn't normally arrive mid-stream).
-            await msg_queue.put(msg)
-
-    interrupt_task = asyncio.create_task(_watch_interrupts())
+    emitted_interrupted = False
+    disconnected = False
 
     try:
-        async for chunk in session.dm.respond_stream(player_input, cancel_event=cancel_event):
-            if chunk == "\n\n*[interrupted]*":
-                await websocket.send_json({"type": "interrupted"})
-            else:
-                await websocket.send_json({"type": "token", "content": chunk})
-    except Exception as exc:
-        log.error("respond_stream error: %s", exc)
-        await websocket.send_json({"type": "error", "message": "Stream error occurred"})
-    finally:
-        cancel_event.set()
-        interrupt_task.cancel()
+        cancel_event = threading.Event()
+        disconnected = await _stream_with_interrupt(
+            websocket,
+            session.dm.stream_first_pass(
+                player_input, cancel_event=cancel_event, speaker=speaker
+            ),
+            msg_queue,
+            cancel_event,
+        )
+        if getattr(session.dm, "last_stream_interrupted", False):
+            emitted_interrupted = True
+            await websocket.send_json({"type": "interrupted"})
+            return last_degraded
 
-        for result in session.dm.last_roll_results:
-            await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
-        last_degraded = await _send_memory_health(websocket, session.memory, last_degraded)
-        await _send_ui_state(websocket, session.dm)
-        await websocket.send_json({"type": "done"})
+        if disconnected:
+            return last_degraded
+
+        pending_rolls = list(getattr(session.dm, "pending_roll_requests", []) or [])
+        if pending_rolls:
+            await websocket.send_json(
+                {
+                    "type": "roll_request",
+                    "rolls": [
+                        _roll_request_to_dict(i, req)
+                        for i, req in enumerate(pending_rolls)
+                    ],
+                }
+            )
+            roll_results: list[RollResult] | None = None
+            while True:
+                msg = await msg_queue.get()
+                if msg is None:
+                    disconnected = True
+                    await session.dm.cancel_pending_rolls()
+                    return last_degraded
+                mtype = msg.get("type")
+                if mtype == "interrupt":
+                    await session.dm.cancel_pending_rolls()
+                    emitted_interrupted = True
+                    await websocket.send_json({"type": "interrupted"})
+                    return last_degraded
+                if mtype == "roll_response":
+                    try:
+                        roll_results = _resolve_web_roll_response(
+                            pending_rolls, msg.get("rolls", [])
+                        )
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                        continue
+                    break
+
+            for result in roll_results:
+                await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
+
+            cancel_event2 = threading.Event()
+            disconnected = await _stream_with_interrupt(
+                websocket,
+                session.dm.stream_with_rolls(
+                    player_input,
+                    roll_results,
+                    cancel_event=cancel_event2,
+                    speaker=speaker,
+                ),
+                msg_queue,
+                cancel_event2,
+            )
+            if getattr(session.dm, "last_stream_interrupted", False):
+                emitted_interrupted = True
+                await websocket.send_json({"type": "interrupted"})
+    except Exception as exc:
+        log.error("stream_response error: %s", exc)
+        if not disconnected:
+            await websocket.send_json({"type": "error", "message": "Stream error occurred"})
+    finally:
+        if not disconnected:
+            if not emitted_interrupted:
+                last_roll_results = getattr(session.dm, "last_roll_results", None)
+                # Phase-2 rolls were already emitted immediately before streaming outcomes.
+                if not pending_rolls_emitted_check(locals()):
+                    if isinstance(last_roll_results, list):
+                        for result in last_roll_results:
+                            await websocket.send_json(
+                                {"type": "roll", "result": _roll_to_dict(result)}
+                            )
+            last_degraded = await _send_memory_health(
+                websocket, session.memory, last_degraded
+            )
+            await _send_ui_state(websocket, session.dm)
+            await websocket.send_json({"type": "done"})
     return last_degraded
+
+
+def pending_rolls_emitted_check(frame_locals: dict) -> bool:
+    """Return True if roll cards were already sent during two-phase resolution."""
+    return bool(frame_locals.get("roll_results"))
 
 
 def _session_ui_state(dm) -> dict | None:
@@ -633,6 +750,64 @@ async def _send_memory_health(
 # ---------------------------------------------------------------------------
 # Serialisation helpers
 # ---------------------------------------------------------------------------
+
+
+def _roll_request_to_dict(index: int, req: RollRequest) -> dict:
+    expr = f"{req.count}d{req.die.value}"
+    if req.modifier > 0:
+        expr += f"+{req.modifier}"
+    elif req.modifier < 0:
+        expr += str(req.modifier)
+    if req.advantage:
+        expr += " (advantage)"
+    elif req.disadvantage:
+        expr += " (disadvantage)"
+    return {
+        "index": index,
+        "label": req.label,
+        "die": req.die.value,
+        "count": req.count,
+        "modifier": req.modifier,
+        "advantage": bool(req.advantage),
+        "disadvantage": bool(req.disadvantage),
+        "expression": expr,
+    }
+
+
+def _resolve_web_roll_response(
+    requests: list[RollRequest],
+    submitted: list[dict] | None,
+) -> list[RollResult]:
+    """Validate and resolve a WebSocket ``roll_response`` payload."""
+    entries = submitted if isinstance(submitted, list) else []
+    results: list[RollResult] = []
+    for i, req in enumerate(requests):
+        entry = entries[i] if i < len(entries) and isinstance(entries[i], dict) else {}
+        mode = str(entry.get("mode", "digital")).strip().lower()
+        raw_total = entry.get("total")
+        if mode == "digital" or raw_total is None or str(raw_total).strip() == "":
+            results.append(roll_dice(req))
+            continue
+        if isinstance(raw_total, bool):
+            raise ValueError(f"Invalid roll total for '{req.label}': must be an integer.")
+        try:
+            total = int(str(raw_total).strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid roll total for '{req.label}': '{raw_total}' is not an integer."
+            ) from exc
+        results.append(
+            RollResult(
+                die=req.die,
+                rolls=[],
+                modifier=req.modifier,
+                total=total,
+                label=req.label,
+                advantage=req.advantage,
+                disadvantage=req.disadvantage,
+            )
+        )
+    return results
 
 
 def _roll_to_dict(result) -> dict:

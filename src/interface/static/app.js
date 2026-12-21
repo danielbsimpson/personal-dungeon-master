@@ -18,16 +18,29 @@ const state = {
   sessionId: null,
   ws: null,
   streaming: false,
+  pending: false,
+  awaitingRoll: false,
+  thinkingEl: null,
   currentDmBubble: null,   // the <div> receiving streaming tokens
   personalities: [],
   selectedPersonality: 'The Sage',
-  avatar: null,            // DmAvatar instance
+  avatar: null,            // DmAvatar or FallbackAvatar instance
 };
+
+function escapeHtml(text) {
+  return String(text == null ? '' : text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 /* ═══════════════════════════════════════════════════════════════
    DOM REFS
 ═══════════════════════════════════════════════════════════════ */
-const $ = id => document.getElementById(id);
+const _hasDom = typeof document !== 'undefined' && typeof document.getElementById === 'function';
+const $ = id => (_hasDom ? document.getElementById(id) : null);
 const setupScreen       = $('setup-screen');
 const gameScreen        = $('game-screen');
 const campaignSelect    = $('campaign-select');
@@ -106,7 +119,7 @@ function buildPersonalityGrid(container, personalities, onSelect) {
 /* ═══════════════════════════════════════════════════════════════
    START SESSION
 ═══════════════════════════════════════════════════════════════ */
-startBtn.addEventListener('click', async () => {
+if (startBtn) startBtn.addEventListener('click', async () => {
   const campaign = campaignSelect.value;
   if (!campaign) return;
 
@@ -135,10 +148,10 @@ startBtn.addEventListener('click', async () => {
     updateSessionHeader(data);
     updateMemoryHealth(data.memory_health, false);
 
-    // Boot avatar with selected personality
+    // Boot avatar with selected personality (graceful fallback when offline)
     const pData = state.personalities.find(p => p.name === data.personality);
     personalityLabel.textContent = data.personality;
-    state.avatar = new DmAvatar($('dm-canvas'), pData || state.personalities[0]);
+    state.avatar = createDmAvatar($('dm-canvas'), pData || state.personalities[0]);
 
     // Open WebSocket
     connectWs();
@@ -164,7 +177,7 @@ function connectWs() {
   });
 
   state.ws.addEventListener('close', () => {
-    if (state.streaming) finishStreaming();
+    if (state.streaming || state.pending || state.awaitingRoll) finishStreaming();
     addSystemMsg('Connection closed.');
   });
 
@@ -189,8 +202,14 @@ function handleServerMsg(msg) {
       break;
 
     case 'token':
+      hideThinkingIndicator();
+      state.pending = false;
       if (!state.streaming) beginStreaming();
       appendToken(msg.content);
+      break;
+
+    case 'roll_request':
+      handleRollRequest(msg.rolls || []);
       break;
 
     case 'roll':
@@ -198,9 +217,12 @@ function handleServerMsg(msg) {
       break;
 
     case 'interrupted':
+      hideThinkingIndicator();
       if (state.currentDmBubble) {
         state.currentDmBubble.classList.remove('streaming');
         state.currentDmBubble.classList.add('interrupted');
+      } else {
+        addSystemMsg('DM response interrupted.');
       }
       break;
 
@@ -214,7 +236,9 @@ function handleServerMsg(msg) {
 
     case 'error':
       addSystemMsg(`⚠ ${msg.message}`);
-      finishStreaming();
+      if (!state.awaitingRoll) {
+        finishStreaming();
+      }
       break;
 
     case 'scene_image':
@@ -260,11 +284,41 @@ function updateMemoryHealth(health, showMessages = true) {
 /* ═══════════════════════════════════════════════════════════════
    STREAMING HELPERS
 ═══════════════════════════════════════════════════════════════ */
+function showThinkingIndicator(label = 'DM is thinking…') {
+  hideThinkingIndicator();
+  if (!chatLog) return;
+  const el = document.createElement('div');
+  el.className = 'msg-thinking';
+  el.setAttribute('role', 'status');
+  el.setAttribute('aria-live', 'polite');
+  el.innerHTML = `<span class="thinking-text">${escapeHtml(label)}</span><span class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span>`;
+  chatLog.appendChild(el);
+  state.thinkingEl = el;
+  scrollToBottom();
+}
+
+function hideThinkingIndicator() {
+  if (state.thinkingEl && state.thinkingEl.parentNode) {
+    state.thinkingEl.parentNode.removeChild(state.thinkingEl);
+  }
+  state.thinkingEl = null;
+}
+
+function disableOpenRollPrompts() {
+  if (!chatLog || typeof chatLog.querySelectorAll !== 'function') return;
+  chatLog.querySelectorAll('.roll-prompt-card:not(.roll-prompt-card--resolved)').forEach(card => {
+    card.classList.add('roll-prompt-card--resolved');
+    card.querySelectorAll('button, input').forEach(el => { el.disabled = true; });
+  });
+}
+
 function beginStreaming() {
+  hideThinkingIndicator();
+  state.pending = false;
   state.streaming = true;
   setInputEnabled(false);
-  interruptBtn.classList.remove('hidden');
-  sendBtn.classList.add('hidden');
+  if (interruptBtn) interruptBtn.classList.remove('hidden');
+  if (sendBtn) sendBtn.classList.add('hidden');
 
   // Create a new DM bubble that will receive tokens
   const wrap = document.createElement('div');
@@ -286,14 +340,137 @@ function appendToken(token) {
 }
 
 function finishStreaming() {
+  hideThinkingIndicator();
+  disableOpenRollPrompts();
   state.streaming = false;
+  state.pending = false;
+  state.awaitingRoll = false;
   if (state.currentDmBubble) {
     state.currentDmBubble.classList.remove('streaming');
     state.currentDmBubble = null;
   }
   setInputEnabled(true);
-  interruptBtn.classList.add('hidden');
-  sendBtn.classList.remove('hidden');
+  if (interruptBtn) interruptBtn.classList.add('hidden');
+  if (sendBtn) sendBtn.classList.remove('hidden');
+}
+
+function handleRollRequest(rolls) {
+  hideThinkingIndicator();
+  if (state.currentDmBubble) {
+    state.currentDmBubble.classList.remove('streaming');
+    state.currentDmBubble = null;
+  }
+  state.streaming = false;
+  state.pending = false;
+  state.awaitingRoll = true;
+  setInputEnabled(false);
+  if (interruptBtn) interruptBtn.classList.remove('hidden');
+  if (sendBtn) sendBtn.classList.add('hidden');
+
+  const card = document.createElement('div');
+  card.className = 'roll-prompt-card';
+
+  const title = document.createElement('div');
+  title.className = 'roll-prompt-title';
+  title.textContent = rolls.length > 1 ? '🎲 Dice Rolls Requested' : '🎲 Dice Roll Requested';
+  card.appendChild(title);
+
+  const inputs = [];
+  rolls.forEach((req, idx) => {
+    const row = document.createElement('div');
+    row.className = 'roll-prompt-row';
+
+    const spec = document.createElement('div');
+    spec.className = 'roll-prompt-spec';
+    const modeTag = req.advantage
+      ? ' <span class="roll-mode-tag">ADV</span>'
+      : (req.disadvantage ? ' <span class="roll-mode-tag">DISADV</span>' : '');
+    spec.innerHTML = `<strong>${escapeHtml(req.label)}</strong>${modeTag}<span class="roll-expr">${escapeHtml(req.expression || ('d' + req.die))}</span>`;
+
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'roll-physical-input';
+    input.placeholder = 'Physical total';
+    input.setAttribute('aria-label', `Physical roll total for ${req.label}`);
+    input.dataset.index = String(idx);
+    inputs.push(input);
+
+    row.appendChild(spec);
+    row.appendChild(input);
+    card.appendChild(row);
+  });
+
+  const errEl = document.createElement('div');
+  errEl.className = 'error-msg hidden';
+  errEl.style.textAlign = 'left';
+  errEl.style.marginTop = '0';
+  card.appendChild(errEl);
+
+  const actions = document.createElement('div');
+  actions.className = 'roll-prompt-actions';
+
+  const digitalBtn = document.createElement('button');
+  digitalBtn.type = 'button';
+  digitalBtn.className = 'btn-primary';
+  digitalBtn.textContent = '🎲 Roll Digitally';
+
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'button';
+  submitBtn.className = 'btn-ghost';
+  submitBtn.textContent = rolls.length > 1 ? 'Submit Rolls' : 'Submit Physical Total';
+
+  const finalize = (payloadRolls) => {
+    errEl.classList.add('hidden');
+    card.classList.add('roll-prompt-card--resolved');
+    digitalBtn.disabled = true;
+    submitBtn.disabled = true;
+    inputs.forEach(inp => { inp.disabled = true; });
+    state.awaitingRoll = false;
+    state.pending = true;
+    showThinkingIndicator('DM is narrating outcome…');
+    sendWs({ type: 'roll_response', rolls: payloadRolls });
+  };
+
+  digitalBtn.addEventListener('click', () => {
+    finalize(rolls.map(() => ({ mode: 'digital' })));
+  });
+
+  const submitPhysical = () => {
+    const payload = [];
+    for (const inp of inputs) {
+      const raw = inp.value.trim();
+      if (raw === '') {
+        payload.push({ mode: 'digital' });
+        continue;
+      }
+      if (!/^-?\d+$/.test(raw)) {
+        errEl.textContent = 'Enter a whole number or leave blank to roll digitally.';
+        errEl.classList.remove('hidden');
+        inp.focus();
+        return;
+      }
+      payload.push({ mode: 'physical', total: parseInt(raw, 10) });
+    }
+    finalize(payload);
+  };
+
+  submitBtn.addEventListener('click', submitPhysical);
+  inputs.forEach(inp => {
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitPhysical();
+      }
+    });
+  });
+
+  actions.appendChild(digitalBtn);
+  actions.appendChild(submitBtn);
+  card.appendChild(actions);
+
+  chatLog.appendChild(card);
+  scrollToBottom();
+  if (inputs[0]) inputs[0].focus();
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -380,8 +557,9 @@ function scrollToBottom() {
    PLAYER INPUT
 ═══════════════════════════════════════════════════════════════ */
 function sendMessage() {
+  if (!playerInput) return;
   const text = playerInput.value.trim();
-  if (!text || state.streaming) return;
+  if (!text || state.streaming || state.pending || state.awaitingRoll) return;
   if (/^\/combat(?:\s+.*)?$/i.test(text)) {
     const arg = text.slice(7).trim();
     runCommand({ command: 'combat', combat: arg || 'toggle' });
@@ -397,28 +575,33 @@ function sendMessage() {
     return;
   }
   appendPlayerMessage(text);
+  state.pending = true;
+  setInputEnabled(false);
+  if (interruptBtn) interruptBtn.classList.remove('hidden');
+  if (sendBtn) sendBtn.classList.add('hidden');
+  showThinkingIndicator('DM is thinking…');
   sendWs({ type: 'message', content: text });
   playerInput.value = '';
 }
 
-sendBtn.addEventListener('click', sendMessage);
-playerInput.addEventListener('keydown', e => {
+if (sendBtn) sendBtn.addEventListener('click', sendMessage);
+if (playerInput) playerInput.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
 });
-interruptBtn.addEventListener('click', () => {
+if (interruptBtn) interruptBtn.addEventListener('click', () => {
   sendWs({ type: 'interrupt' });
 });
 
 function setInputEnabled(enabled) {
-  playerInput.disabled = !enabled;
-  sendBtn.disabled = !enabled;
-  if (enabled) playerInput.focus();
+  if (playerInput) playerInput.disabled = !enabled;
+  if (sendBtn) sendBtn.disabled = !enabled;
+  if (enabled && playerInput && typeof playerInput.focus === 'function') playerInput.focus();
 }
 
 /* ═══════════════════════════════════════════════════════════════
    QUICK COMMANDS
 ═══════════════════════════════════════════════════════════════ */
-document.querySelectorAll('.quick-btn').forEach(btn => {
+if (_hasDom) document.querySelectorAll('.quick-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const cmd = btn.dataset.cmd;
     if (cmd === 'roll')  return promptModal('Roll Dice', 'e.g. d20+3 or 2d6', handleRoll);
@@ -604,7 +787,7 @@ function appendInfoCard(title, htmlContent) {
 /* ═══════════════════════════════════════════════════════════════
    PERSONALITY SWITCH MODAL
 ═══════════════════════════════════════════════════════════════ */
-switchBtn.addEventListener('click', () => {
+if (switchBtn) switchBtn.addEventListener('click', () => {
   buildPersonalityGrid(modalGrid, state.personalities, (p) => {
     modalGrid.querySelectorAll('.p-card').forEach(el =>
       el.classList.toggle('selected', el.dataset.name === p.name)
@@ -616,8 +799,8 @@ switchBtn.addEventListener('click', () => {
   if (cur) cur.classList.add('selected');
   personalityModal.classList.remove('hidden');
 });
-modalCancel.addEventListener('click', () => personalityModal.classList.add('hidden'));
-personalityModal.addEventListener('click', e => {
+if (modalCancel) modalCancel.addEventListener('click', () => personalityModal.classList.add('hidden'));
+if (personalityModal) personalityModal.addEventListener('click', e => {
   if (e.target === personalityModal) personalityModal.classList.add('hidden');
 });
 
@@ -642,10 +825,10 @@ function submitInputModal() {
   _inputModalCallback = null;
 }
 
-inputModalConfirm.addEventListener('click', submitInputModal);
-inputModalCancel.addEventListener('click', () => { inputModal.classList.add('hidden'); _inputModalCallback = null; });
-inputModalField.addEventListener('keydown', e => { if (e.key === 'Enter') submitInputModal(); });
-inputModal.addEventListener('click', e => { if (e.target === inputModal) { inputModal.classList.add('hidden'); _inputModalCallback = null; } });
+if (inputModalConfirm) inputModalConfirm.addEventListener('click', submitInputModal);
+if (inputModalCancel) inputModalCancel.addEventListener('click', () => { inputModal.classList.add('hidden'); _inputModalCallback = null; });
+if (inputModalField) inputModalField.addEventListener('keydown', e => { if (e.key === 'Enter') submitInputModal(); });
+if (inputModal) inputModal.addEventListener('click', e => { if (e.target === inputModal) { inputModal.classList.add('hidden'); _inputModalCallback = null; } });
 
 /* ═══════════════════════════════════════════════════════════════
    SCENE IMAGE (Phase 13 hook)
@@ -662,45 +845,83 @@ function showSceneImage(url, caption) {
    Handles the subset produced by the DM: bold, italic, headers,
    unordered lists, horizontal rules, paragraphs.
 ═══════════════════════════════════════════════════════════════ */
+function formatInlineMarkdown(line) {
+  return line
+    .replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*(.+?)\*\*/g,     '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g,         '<em>$1</em>')
+    .replace(/_(.+?)_/g,           '<em>$1</em>')
+    .replace(/`([^`]+)`/g,         '<code>$1</code>');
+}
+
 function renderMarkdown(text) {
-  // Escape HTML first
-  let html = text
+  const escaped = String(text == null ? '' : text)
+    .replace(/\r\n/g, '\n')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
-  // Headers
-  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-  html = html.replace(/^## (.+)$/gm,  '<h2>$1</h2>');
-  html = html.replace(/^# (.+)$/gm,   '<h1>$1</h1>');
+  const lines = escaped.split('\n');
+  const out = [];
+  let mode = null; // 'p' | 'ul' | 'ol' | null
+  let buf = [];
 
-  // Bold + italic
-  html = html.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-  html = html.replace(/\*\*(.+?)\*\*/g,     '<strong>$1</strong>');
-  html = html.replace(/\*(.+?)\*/g,         '<em>$1</em>');
-  html = html.replace(/_(.+?)_/g,           '<em>$1</em>');
+  const flush = () => {
+    if (!mode || buf.length === 0) {
+      mode = null;
+      buf = [];
+      return;
+    }
+    if (mode === 'p') {
+      out.push('<p>' + buf.map(formatInlineMarkdown).join('<br>') + '</p>');
+    } else if (mode === 'ul') {
+      out.push('<ul>' + buf.map(item => '<li>' + formatInlineMarkdown(item) + '</li>').join('') + '</ul>');
+    } else if (mode === 'ol') {
+      out.push('<ol>' + buf.map(item => '<li>' + formatInlineMarkdown(item) + '</li>').join('') + '</ol>');
+    }
+    mode = null;
+    buf = [];
+  };
 
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flush();
+      continue;
+    }
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      flush();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${formatInlineMarkdown(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      flush();
+      out.push('<hr>');
+      continue;
+    }
+    const ulMatch = trimmed.match(/^[*-]\s+(.+)$/);
+    if (ulMatch) {
+      if (mode !== 'ul') flush();
+      mode = 'ul';
+      buf.push(ulMatch[1]);
+      continue;
+    }
+    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (mode !== 'ol') flush();
+      mode = 'ol';
+      buf.push(olMatch[1]);
+      continue;
+    }
+    if (mode !== 'p') flush();
+    mode = 'p';
+    buf.push(rawLine);
+  }
+  flush();
 
-  // HR
-  html = html.replace(/^---+$/gm, '<hr>');
-
-  // Unordered lists
-  html = html.replace(/^[*-] (.+)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*<\/li>)/s, '<ul>$1</ul>');
-
-  // Paragraphs — split on double newline
-  const blocks = html.split(/\n{2,}/);
-  html = blocks.map(block => {
-    block = block.trim();
-    if (!block) return '';
-    if (/^<(h[1-3]|ul|ol|hr|li)/.test(block)) return block;
-    // Replace remaining single newlines with <br> inside a paragraph
-    return '<p>' + block.replace(/\n/g, '<br>') + '</p>';
-  }).join('\n');
-
-  return html;
+  return out.join('\n');
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -829,25 +1050,35 @@ class DmAvatar {
   _startAnimation() {
     if (this._gsapTween) this._gsapTween.kill();
 
-    // Gentle idle: bob up/down + slow y-rotation + arm sway
-    this._gsapTween = gsap.timeline({ repeat: -1, yoyo: true });
-    this._gsapTween.to(this._params, {
-      y: 0.18,
-      armRot: 0.22,
-      duration: 1.4,
-      ease: 'sine.inOut',
-    });
+    const hasGsap = typeof gsap !== 'undefined' && gsap && typeof gsap.timeline === 'function';
+    if (hasGsap) {
+      // Gentle idle: bob up/down + slow y-rotation + arm sway
+      this._gsapTween = gsap.timeline({ repeat: -1, yoyo: true });
+      this._gsapTween.to(this._params, {
+        y: 0.18,
+        armRot: 0.22,
+        duration: 1.4,
+        ease: 'sine.inOut',
+      });
 
-    gsap.to(this._params, {
-      ry: Math.PI * 2,
-      duration: 22,
-      repeat: -1,
-      ease: 'none',
-    });
+      gsap.to(this._params, {
+        ry: Math.PI * 2,
+        duration: 22,
+        repeat: -1,
+        ease: 'none',
+      });
+    }
 
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // Render loop
     const tick = () => {
       this._rafId = requestAnimationFrame(tick);
+      if (!hasGsap) {
+        const t = ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime) / 1000;
+        this._params.y = Math.sin(t * 2.2) * 0.09 + 0.09;
+        this._params.armRot = (Math.sin(t * 2.2) * 0.5 + 0.5) * 0.22;
+        this._params.ry = (t * Math.PI * 2) / 22;
+      }
       this._group.position.y = this._params.y - 0.3;
       this._group.rotation.y = this._params.ry;
       for (let i = 0; i < this._arms.length; i++) {
@@ -864,16 +1095,99 @@ class DmAvatar {
   }
 
   destroy() {
-    cancelAnimationFrame(this._rafId);
+    if (this._rafId != null) cancelAnimationFrame(this._rafId);
     if (this._gsapTween) this._gsapTween.kill();
-    this._renderer.dispose();
+    if (this._renderer && typeof this._renderer.dispose === 'function') this._renderer.dispose();
   }
+}
+
+class FallbackAvatar {
+  constructor(canvas, personalityData) {
+    this._canvas = canvas;
+    this._fallbackEl = $('avatar-fallback');
+    this.switchPersonality(personalityData);
+  }
+
+  switchPersonality(personalityData) {
+    const name = personalityData && personalityData.name ? personalityData.name : 'The Sage';
+    const [hh, bh] = PERSONALITY_COLORS[name] || [45, 200];
+    const initials = name.replace(/^The\s+/i, '').slice(0, 2).toUpperCase() || 'DM';
+    const ctx = this._canvas && typeof this._canvas.getContext === 'function'
+      ? this._canvas.getContext('2d')
+      : null;
+
+    if (ctx) {
+      if (this._canvas.classList) this._canvas.classList.remove('hidden');
+      if (this._fallbackEl && this._fallbackEl.classList) this._fallbackEl.classList.add('hidden');
+      const w = this._canvas.offsetWidth || 180;
+      const h = this._canvas.offsetHeight || 200;
+      this._canvas.width = w;
+      this._canvas.height = h;
+      ctx.clearRect(0, 0, w, h);
+      const grad = ctx.createRadialGradient(w / 2, h / 2 - 10, 12, w / 2, h / 2, w * 0.65);
+      grad.addColorStop(0, `hsl(${hh}, 50%, 36%)`);
+      grad.addColorStop(1, `hsl(${bh}, 45%, 10%)`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+      ctx.beginPath();
+      ctx.arc(w / 2, h / 2, 48, 0, Math.PI * 2);
+      ctx.fillStyle = `hsl(${bh}, 45%, 18%)`;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = `hsl(${hh}, 65%, 55%)`;
+      ctx.stroke();
+      ctx.fillStyle = `hsl(${hh}, 80%, 78%)`;
+      ctx.font = '600 32px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(initials, w / 2, h / 2);
+    } else if (this._fallbackEl) {
+      if (this._canvas && this._canvas.classList) this._canvas.classList.add('hidden');
+      if (this._fallbackEl.classList) this._fallbackEl.classList.remove('hidden');
+      this._fallbackEl.textContent = initials;
+      this._fallbackEl.title = name;
+      this._fallbackEl.style.background = `radial-gradient(circle at 50% 40%, hsl(${hh}, 45%, 32%), hsl(${bh}, 45%, 10%))`;
+    }
+  }
+
+  destroy() {}
+}
+
+function createDmAvatar(canvas, personalityData) {
+  if (typeof THREE !== 'undefined' && THREE && canvas) {
+    try {
+      return new DmAvatar(canvas, personalityData);
+    } catch (_err) {
+      // Fall through cleanly when WebGL or CDN animation libraries are unavailable.
+    }
+  }
+  return new FallbackAvatar(canvas, personalityData);
 }
 
 /* ═══════════════════════════════════════════════════════════════
    BOOT
 ═══════════════════════════════════════════════════════════════ */
-init().catch(err => {
-  setupError.textContent = `Failed to load: ${err.message}`;
-  setupError.classList.remove('hidden');
-});
+if (_hasDom && setupScreen) {
+  init().catch(err => {
+    if (setupError) {
+      setupError.textContent = `Failed to load: ${err.message}`;
+      setupError.classList.remove('hidden');
+    }
+  });
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    state,
+    escapeHtml,
+    renderMarkdown,
+    createDmAvatar,
+    FallbackAvatar,
+    DmAvatar,
+    sendMessage,
+    finishStreaming,
+    handleRollRequest,
+    showThinkingIndicator,
+    hideThinkingIndicator,
+  };
+}

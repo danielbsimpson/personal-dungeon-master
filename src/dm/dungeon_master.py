@@ -44,6 +44,9 @@ from src.rules.reference import NarrativeState
 log = logging.getLogger(__name__)
 
 
+_STREAM_END = object()
+
+
 class DungeonMaster:
     """
     The LLM-powered Dungeon Master agent.
@@ -108,6 +111,7 @@ class DungeonMaster:
         # and respond_with_rolls() / stream_with_rolls().
         self._pending_player_input: str | None = None
         self._pending_first_response: str | None = None
+        self._pending_emitted_text: str = ""
         self._pending_system_prompt: str | None = None
         self._pending_session_msgs: list | None = None
         self._pending_speaker: str | None = None
@@ -489,10 +493,33 @@ class DungeonMaster:
         """Reset ephemeral state cached between phase 1 and phase 2."""
         self._pending_player_input = None
         self._pending_first_response = None
+        self._pending_emitted_text = ""
         self._pending_system_prompt = None
         self._pending_session_msgs = None
         self._pending_speaker = None
         self._pending_roll_requests = []
+
+    async def cancel_pending_rolls(self) -> None:
+        """Cancel a paused first-pass turn awaiting dice rolls.
+
+        Commits only the pre-roll narration actually emitted to the player and
+        clears pending roll state so the next turn starts cleanly.
+        """
+        player_input = self._pending_player_input
+        if player_input is None:
+            self._clear_pending_turn()
+            return
+
+        emitted_text = self._pending_emitted_text
+        speaker = self._pending_speaker
+        self._clear_pending_turn()
+        self._last_stream_interrupted = True
+        await self._commit_turn(
+            player_input,
+            emitted_text,
+            speaker=speaker,
+            roll_results=[],
+        )
 
     async def _commit_turn(
         self,
@@ -924,6 +951,97 @@ class DungeonMaster:
 
         return buf, "", False
 
+    async def _iter_llm_stream(
+        self,
+        messages: list[dict],
+        *,
+        cancel_event: threading.Event | None = None,
+    ):
+        """Iterate synchronous ``self._llm.stream()`` off the asyncio event loop.
+
+        Uses a 1-step pull handshake between the consumer and a daemon producer
+        thread so blocking provider reads never stall WebSocket interrupts while
+        remaining deterministic for tests that set *cancel_event* mid-stream.
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        loop = asyncio.get_running_loop()
+        chunk_queue: asyncio.Queue[object] = asyncio.Queue()
+        request_next = threading.Event()
+        stop_local = threading.Event()
+        error_holder: list[BaseException] = []
+
+        def _safe_put(item: object) -> None:
+            try:
+                loop.call_soon_threadsafe(chunk_queue.put_nowait, item)
+            except RuntimeError:
+                # Event loop already closed during shutdown.
+                pass
+
+        def _producer() -> None:
+            it = None
+            try:
+                it = iter(
+                    self._llm.stream(
+                        messages,
+                        temperature=self._settings.dm_temperature,
+                        max_tokens=self._settings.max_tokens,
+                    )
+                )
+                while not stop_local.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if not request_next.wait(timeout=0.05):
+                        continue
+                    request_next.clear()
+                    if stop_local.is_set() or (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
+                        break
+                    try:
+                        chunk = next(it)
+                    except StopIteration:
+                        break
+                    _safe_put(chunk)
+            except BaseException as exc:  # noqa: BLE001
+                error_holder.append(exc)
+            finally:
+                close_fn = getattr(it, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
+                _safe_put(_STREAM_END)
+
+        worker = threading.Thread(target=_producer, daemon=True)
+        worker.start()
+
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                request_next.set()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    try:
+                        item = await asyncio.wait_for(chunk_queue.get(), timeout=0.02)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                if item is _STREAM_END:
+                    if error_holder:
+                        raise error_holder[0]
+                    return
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                yield item
+        finally:
+            stop_local.set()
+            request_next.set()
+
     async def stream_first_pass(
         self,
         player_input: str,
@@ -977,10 +1095,8 @@ class DungeonMaster:
         roll_requests: list = []
 
         try:
-            for chunk in self._llm.stream(
-                messages,
-                temperature=self._settings.dm_temperature,
-                max_tokens=self._settings.max_tokens,
+            async for chunk in self._iter_llm_stream(
+                messages, cancel_event=cancel_event
             ):
                 if cancel_event is not None and cancel_event.is_set():
                     interrupted = True
@@ -997,6 +1113,9 @@ class DungeonMaster:
                         pending = ""
                 else:
                     tail_parts.append(chunk)
+
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted = True
 
             completed_loop = True
 
@@ -1026,6 +1145,7 @@ class DungeonMaster:
             if not interrupted and roll_requests:
                 self._pending_player_input = player_input
                 self._pending_first_response = emitted_text + "".join(tail_parts)
+                self._pending_emitted_text = emitted_text
                 self._pending_system_prompt = system_prompt
                 self._pending_session_msgs = session_msgs
                 self._pending_speaker = speaker
@@ -1073,16 +1193,16 @@ class DungeonMaster:
         completed_loop = False
 
         try:
-            for chunk in self._llm.stream(
-                messages,
-                temperature=self._settings.dm_temperature,
-                max_tokens=self._settings.max_tokens,
+            async for chunk in self._iter_llm_stream(
+                messages, cancel_event=cancel_event
             ):
                 if cancel_event is not None and cancel_event.is_set():
                     interrupted = True
                     break
                 emitted_parts.append(chunk)
                 yield chunk
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted = True
             completed_loop = True
         finally:
             if not completed_loop:
@@ -1203,10 +1323,8 @@ class DungeonMaster:
         completed_loop = False
 
         try:
-            for chunk in self._llm.stream(
-                messages,
-                temperature=self._settings.dm_temperature,
-                max_tokens=self._settings.max_tokens,
+            async for chunk in self._iter_llm_stream(
+                messages, cancel_event=cancel_event
             ):
                 if cancel_event is not None and cancel_event.is_set():
                     interrupted = True
@@ -1217,6 +1335,9 @@ class DungeonMaster:
                 if safe:
                     response_parts.append(safe)
                     yield safe
+
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted = True
 
             completed_loop = True
 
