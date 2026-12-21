@@ -472,3 +472,67 @@ class TestSessionResumeCLI:
 
         dm.full_reset.assert_awaited_once()
         mem.full_reset.assert_not_awaited()
+
+
+class TestUndoAndRetryCLI:
+    async def test_undo_and_retry_handle_empty_and_prior_turn(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        dm = MagicMock()
+        dm.has_saved_session = False
+        dm.personality.name = "The Sage"
+        dm.campaign.characters = [_char("Aldric")]
+        dm.active_character_index = 0
+        dm.last_roll_results = []
+        dm.rules = MagicMock()
+        dm.start_campaign = AsyncMock(return_value="Opening scene.")
+        dm.end_session = AsyncMock()
+        dm.undo_last_turn = AsyncMock(
+            side_effect=[
+                None,
+                None,
+                {
+                    "player_input": "I pick the lock.",
+                    "speaker": None,
+                    "dm_response": "Bad reply.",
+                    "turn": 2,
+                    "ingestion_cancelled": True,
+                },
+                {
+                    "player_input": "I check for traps.",
+                    "speaker": "Aldric",
+                    "dm_response": "Old reply.",
+                    "turn": 2,
+                    "ingestion_cancelled": False,
+                },
+            ]
+        )
+
+        mem = MagicMock()
+        mem.consume_health_warnings.return_value = []
+
+        retried: list[tuple[str, str | None]] = []
+
+        async def _fake_stream(_dm, action, speaker=None):
+            retried.append((action, speaker))
+            return False
+
+        monkeypatch.setattr(cli, "_stream_dm_response_two_phase", _fake_stream)
+        inputs = iter(["/undo", "/retry", "/undo", "/retry", "/quit"])
+        monkeypatch.setattr(cli.Prompt, "ask", lambda *_a, **_kw: next(inputs))
+
+        buf = StringIO()
+        orig = cli.console
+        cli.console = Console(file=buf, force_terminal=False, width=120)
+        try:
+            await cli.run_session(dm, mem)
+        finally:
+            cli.console = orig
+
+        out = buf.getvalue()
+        assert "Nothing to undo" in out
+        assert "Nothing to retry" in out
+        assert "Undid" in out
+        assert "Retrying" in out
+        assert retried == [("I check for traps.", "Aldric")]
+

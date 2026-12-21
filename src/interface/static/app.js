@@ -22,6 +22,7 @@ const state = {
   awaitingRoll: false,
   thinkingEl: null,
   currentDmBubble: null,   // the <div> receiving streaming tokens
+  turnHistory: [],         // [{ playerEl, dmEls }] for /undo and /retry UI sync
   personalities: [],
   selectedPersonality: 'The Sage',
   avatar: null,            // DmAvatar or FallbackAvatar instance
@@ -216,6 +217,22 @@ function handleServerMsg(msg) {
       appendRollCard(msg.result);
       break;
 
+    case 'retry_started': {
+      const last = state.turnHistory[state.turnHistory.length - 1];
+      if (last && Array.isArray(last.dmEls)) {
+        last.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
+        last.dmEls = [];
+      }
+      showThinkingIndicator('Regenerating DM reply…');
+      break;
+    }
+
+    case 'retry_result':
+      if (!msg.retried && msg.message) {
+        addSystemMsg(msg.message);
+      }
+      break;
+
     case 'interrupted':
       hideThinkingIndicator();
       if (state.currentDmBubble) {
@@ -327,6 +344,8 @@ function beginStreaming() {
   bubble.className = 'msg-dm streaming';
   wrap.appendChild(bubble);
   chatLog.appendChild(wrap);
+  const lastTurn = state.turnHistory[state.turnHistory.length - 1];
+  if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(wrap);
   state.currentDmBubble = bubble;
   state.currentDmBubble._rawText = '';
   scrollToBottom();
@@ -495,6 +514,7 @@ function appendPlayerMessage(text) {
   bubble.textContent = text;
   wrap.appendChild(bubble);
   chatLog.appendChild(wrap);
+  state.turnHistory.push({ playerEl: wrap, dmEls: [] });
   scrollToBottom();
 }
 
@@ -531,13 +551,17 @@ function appendRollCard(result) {
   div.innerHTML = `
     <span class="roll-badge">d${result.die}</span>
     <div>
-      <div class="roll-label">🎲 ${result.label}${modeTag}</div>
+      <div class="roll-label">🎲 ${escapeHtml(result.label)}${modeTag}</div>
       <div class="roll-detail">Rolls: ${rollsStr}${modStr ? '  ' + modStr : ''}</div>
     </div>
     <div class="roll-total">${result.total}</div>
     ${critTag}
   `;
   chatLog.appendChild(div);
+  if (state.streaming || state.pending || state.awaitingRoll) {
+    const lastTurn = state.turnHistory[state.turnHistory.length - 1];
+    if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(div);
+  }
   scrollToBottom();
 }
 
@@ -560,6 +584,16 @@ function sendMessage() {
   if (!playerInput) return;
   const text = playerInput.value.trim();
   if (!text || state.streaming || state.pending || state.awaitingRoll) return;
+  if (/^\/undo$/i.test(text)) {
+    playerInput.value = '';
+    runCommand({ command: 'undo' });
+    return;
+  }
+  if (/^\/retry$/i.test(text)) {
+    playerInput.value = '';
+    triggerRetry();
+    return;
+  }
   if (/^\/combat(?:\s+.*)?$/i.test(text)) {
     const arg = text.slice(7).trim();
     runCommand({ command: 'combat', combat: arg || 'toggle' });
@@ -592,9 +626,24 @@ if (interruptBtn) interruptBtn.addEventListener('click', () => {
   sendWs({ type: 'interrupt' });
 });
 
+function triggerRetry() {
+  if (state.streaming || state.pending || state.awaitingRoll) return;
+  state.pending = true;
+  setInputEnabled(false);
+  if (interruptBtn) interruptBtn.classList.remove('hidden');
+  if (sendBtn) sendBtn.classList.add('hidden');
+  showThinkingIndicator('Retrying last turn…');
+  sendWs({ type: 'retry' });
+}
+
 function setInputEnabled(enabled) {
   if (playerInput) playerInput.disabled = !enabled;
   if (sendBtn) sendBtn.disabled = !enabled;
+  if (_hasDom && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('.quick-btn[data-cmd="retry"], .quick-btn[data-cmd="undo"]').forEach(btn => {
+      btn.disabled = !enabled;
+    });
+  }
   if (enabled && playerInput && typeof playerInput.focus === 'function') playerInput.focus();
 }
 
@@ -610,6 +659,8 @@ if (_hasDom) document.querySelectorAll('.quick-btn').forEach(btn => {
     if (cmd === 'journal') runCommand({ command: 'journal' });
     if (cmd === 'scene')   runCommand({ command: 'scene' });
     if (cmd === 'combat')  runCommand({ command: 'combat', combat: 'toggle' });
+    if (cmd === 'retry')   triggerRetry();
+    if (cmd === 'undo')    runCommand({ command: 'undo' });
   });
 });
 
@@ -644,6 +695,29 @@ function renderCommandResult(data) {
     appendInfoCard(`Rules: ${data.topic}`, renderMarkdown(data.data));
   } else if (data.command === 'reset') {
     addSystemMsg('Session window cleared.');
+  } else if (data.command === 'undo') {
+    if (data.data && data.data.undone) {
+      const removed = state.turnHistory.pop();
+      if (removed) {
+        if (removed.playerEl && removed.playerEl.parentNode) removed.playerEl.parentNode.removeChild(removed.playerEl);
+        if (Array.isArray(removed.dmEls)) {
+          removed.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
+        }
+      }
+    }
+    addSystemMsg((data.data && data.data.message) || 'Undo complete.');
+  } else if (data.command === 'retry') {
+    if (data.data && data.data.retried) {
+      const last = state.turnHistory[state.turnHistory.length - 1];
+      if (last && Array.isArray(last.dmEls)) {
+        last.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
+        last.dmEls = [];
+      }
+      if (Array.isArray(data.data.rolls)) data.data.rolls.forEach(appendRollCard);
+      appendDmMessage(data.data.response);
+    } else {
+      addSystemMsg((data.data && data.data.message) || 'Nothing to retry.');
+    }
   } else if (data.command === 'fullreset') {
     addSystemMsg('Full reset complete. Knowledge graph wiped.');
   } else if (data.command === 'personality') {

@@ -1352,3 +1352,73 @@ class TestSessionResumeAndReset:
         assert dm.is_resumed is False
         assert dm.last_roll_results == []
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestRetryAndUndo (Ticket #12)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestRetryAndUndo:
+    def _make_dm(self, *, undo_return=None, llm_replies=None) -> DungeonMaster:
+        llm = MagicMock()
+        replies = list(llm_replies or ["Fresh narration."])
+        idx = 0
+
+        def _complete(_messages, **_kwargs):
+            nonlocal idx
+            val = replies[min(idx, len(replies) - 1)]
+            idx += 1
+            return val
+
+        llm.complete = MagicMock(side_effect=_complete)
+        llm.context_window = 4096
+        memory = _make_memory(progress=0)
+        memory.undo_last_turn = AsyncMock(return_value=undo_return)
+        memory.turn_count = 2 if undo_return else 0
+        return DungeonMaster(llm, _make_party_campaign(), _make_rules(), memory)
+
+    async def test_undo_returns_none_when_no_prior_turn(self):
+        dm = self._make_dm(undo_return=None)
+        assert await dm.undo_last_turn() is None
+        assert await dm.retry_last_turn() is None
+
+    async def test_undo_decrements_turn_and_unwraps_speaker_prefix(self):
+        dm = self._make_dm(
+            undo_return={
+                "player_input": "[Mira] I examine the lock.",
+                "speaker": None,
+                "dm_response": "Old reply.",
+                "turn": None,
+                "ingestion_cancelled": False,
+            }
+        )
+        undone = await dm.undo_last_turn()
+        assert undone is not None
+        assert undone["speaker"] == "Mira"
+        assert undone["player_input"] == "I examine the lock."
+
+    async def test_retry_replays_player_input_and_speaker(self):
+        dm = self._make_dm(
+            undo_return={
+                "player_input": "I search the altar.",
+                "speaker": "Mira",
+                "dm_response": "Hallucinated reply.",
+                "turn": 2,
+                "ingestion_cancelled": True,
+            },
+            llm_replies=["You notice a hidden latch beneath the cloth."],
+        )
+        result = await dm.retry_last_turn()
+        assert result is not None
+        assert result["response"] == "You notice a hidden latch beneath the cloth."
+        assert result["ingestion_cancelled"] is True
+        user_msg = dm._llm.complete.call_args[0][0][-1]["content"]
+        assert user_msg == "[Mira] I search the altar."
+        dm._memory.record_turn.assert_called_once_with(
+            "I search the altar.",
+            "You notice a hidden latch beneath the cloth.",
+            2,
+            "Mira",
+        )
+
+

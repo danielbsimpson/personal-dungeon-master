@@ -335,6 +335,51 @@ class DungeonMaster:
         if isinstance(chars, list):
             self._character_state.sync_party(chars)
 
+    async def undo_last_turn(self) -> dict | None:
+        """Undo the last completed player+DM exchange without polluting memory.
+
+        Clears any pending roll/deferred state, removes the turn from the
+        short-term session window, and asks memory to cancel any pending
+        background Graphiti ingestion for that turn.
+        """
+        self._clear_pending_turn()
+        self._deferred_commit = None
+        self._last_roll_results = []
+
+        undo_fn = getattr(self._memory, "undo_last_turn", None)
+        if not callable(undo_fn):
+            return None
+        undone = await undo_fn()
+        if undone is None:
+            return None
+
+        turn = undone.get("turn")
+        if turn is not None and self._turn == turn:
+            self._turn = max(0, self._turn - 1)
+
+        if undone.get("speaker") is None:
+            raw_input = str(undone.get("player_input", ""))
+            chars = getattr(self._campaign, "characters", None)
+            if raw_input.startswith("[") and "] " in raw_input and isinstance(chars, list):
+                prefix, rest = raw_input[1:].split("] ", 1)
+                if any(
+                    isinstance(getattr(c, "name", None), str)
+                    and c.name.lower() == prefix.strip().lower()
+                    for c in chars
+                ):
+                    undone = {**undone, "speaker": prefix.strip(), "player_input": rest}
+        return undone
+
+    async def retry_last_turn(self) -> dict | None:
+        """Undo the last turn and regenerate a fresh DM reply for the same input."""
+        undone = await self.undo_last_turn()
+        if undone is None:
+            return None
+        response = await self.respond(
+            undone["player_input"], speaker=undone.get("speaker")
+        )
+        return {**undone, "response": response}
+
     async def respond(self, player_input: str, speaker: str | None = None) -> str:
         """
         Generate a DM response to *player_input*.

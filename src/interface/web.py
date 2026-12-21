@@ -377,6 +377,57 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
     if cmd == "save":
         return {"command": "save"}
 
+    if cmd == "undo":
+        undone = await session.dm.undo_last_turn()
+        if undone is None:
+            return {
+                "command": "undo",
+                "data": {
+                    "undone": False,
+                    "message": "Nothing to undo — no prior turn to revert.",
+                },
+            }
+        note = (
+            " (pending memory ingestion cancelled)"
+            if undone.get("ingestion_cancelled")
+            else ""
+        )
+        return {
+            "command": "undo",
+            "data": {
+                "undone": True,
+                "player_input": undone["player_input"],
+                "speaker": undone.get("speaker"),
+                "ingestion_cancelled": bool(undone.get("ingestion_cancelled")),
+                "message": f"Undid the last turn{note}.",
+            },
+        }
+
+    if cmd == "retry":
+        retried = await session.dm.retry_last_turn()
+        if retried is None:
+            return {
+                "command": "retry",
+                "data": {
+                    "retried": False,
+                    "message": "Nothing to retry — no prior turn to regenerate.",
+                },
+            }
+        rolls = getattr(session.dm, "last_roll_results", [])
+        return {
+            "command": "retry",
+            "data": {
+                "retried": True,
+                "player_input": retried["player_input"],
+                "speaker": retried.get("speaker"),
+                "response": retried["response"],
+                "ingestion_cancelled": bool(retried.get("ingestion_cancelled")),
+                "rolls": [
+                    _roll_to_dict(r) for r in (rolls if isinstance(rolls, list) else [])
+                ],
+            },
+        }
+
     if cmd == "personality":
         if not body.personality:
             raise HTTPException(status_code=400, detail="personality is required")
@@ -515,6 +566,34 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
                 if player_input:
                     last_degraded = await _stream_response(
                         websocket, session, player_input, msg_queue, last_degraded
+                    )
+            elif msg_type == "retry":
+                undone = await session.dm.undo_last_turn()
+                if undone is None:
+                    await websocket.send_json(
+                        {
+                            "type": "retry_result",
+                            "retried": False,
+                            "message": "Nothing to retry — no prior turn to regenerate.",
+                        }
+                    )
+                    await websocket.send_json({"type": "done"})
+                else:
+                    await websocket.send_json(
+                        {
+                            "type": "retry_started",
+                            "player_input": undone["player_input"],
+                            "speaker": undone.get("speaker"),
+                            "ingestion_cancelled": bool(undone.get("ingestion_cancelled")),
+                        }
+                    )
+                    last_degraded = await _stream_response(
+                        websocket,
+                        session,
+                        undone["player_input"],
+                        msg_queue,
+                        last_degraded,
+                        speaker=undone.get("speaker"),
                     )
 
     finally:

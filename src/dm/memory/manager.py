@@ -28,6 +28,7 @@ import gc
 import json
 import logging
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -42,6 +43,26 @@ from .raptor import RaptorTree
 from .session_store import SessionStore
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _PendingIngestion:
+    """Tracks a queued or running background Graphiti ingestion task."""
+
+    turn: int
+    prev_task: Optional[asyncio.Task[None]]
+    task: Optional[asyncio.Task[None]] = None
+    cancelled: bool = False
+
+
+@dataclass
+class _RecordedTurn:
+    """Metadata for a recently recorded player turn so ``/undo`` can reverse it."""
+
+    turn: int
+    player_input: str
+    speaker: str | None
+    episode_text: str
 
 
 class MemoryManager:
@@ -75,6 +96,8 @@ class MemoryManager:
         self._turn_count: int = 0
         # Background ingestion / RAPTOR task chain (FIFO)
         self._bg_task: Optional[asyncio.Task[None]] = None
+        self._pending_ingestions: dict[int, _PendingIngestion] = {}
+        self._recorded_turns: list[_RecordedTurn] = []
         # Degraded-memory health tracking
         self._health_issues: dict[str, str] = {}
         self._unseen_warnings: list[str] = []
@@ -130,24 +153,62 @@ class MemoryManager:
         return self._bg_task is not None and not self._bg_task.done()
 
     def _enqueue_background(
-        self, coro_factory: Callable[[], Awaitable[None]]
+        self,
+        coro_factory: Callable[[], Awaitable[None]],
+        *,
+        turn: int | None = None,
     ) -> asyncio.Task[None]:
         """Schedule *coro_factory* behind any previous background memory task (FIFO)."""
         prev = self._bg_task
+        entry = (
+            _PendingIngestion(turn=turn, prev_task=prev)
+            if turn is not None
+            else None
+        )
 
         async def _runner() -> None:
             if prev is not None:
                 try:
                     await prev
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
-            await coro_factory()
+            if entry is not None and entry.cancelled:
+                if self._pending_ingestions.get(entry.turn) is entry:
+                    self._pending_ingestions.pop(entry.turn, None)
+                return
+            try:
+                await coro_factory()
+            except asyncio.CancelledError:
+                if entry is not None and entry.cancelled:
+                    return
+                raise
+            finally:
+                if entry is not None and self._pending_ingestions.get(entry.turn) is entry:
+                    self._pending_ingestions.pop(entry.turn, None)
 
         task = asyncio.create_task(_runner())
+        if entry is not None:
+            entry.task = task
+            self._pending_ingestions[entry.turn] = entry
         self._bg_task = task
         return task
+
+    async def _cancel_pending_ingestion(self, turn: int) -> bool:
+        """Cancel or skip pending background Graphiti ingestion for *turn*."""
+        entry = self._pending_ingestions.pop(turn, None)
+        if entry is None:
+            return False
+        entry.cancelled = True
+        task = entry.task
+        if task is None or task.done():
+            return False
+        if entry.prev_task is None or entry.prev_task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return True
 
     async def flush_pending(self) -> None:
         """Await any in-flight background ingestion or RAPTOR rebuild tasks."""
@@ -155,6 +216,8 @@ class MemoryManager:
             task = self._bg_task
             try:
                 await task
+            except asyncio.CancelledError:
+                pass
             finally:
                 if self._bg_task is task:
                     self._bg_task = None
@@ -291,6 +354,19 @@ class MemoryManager:
         if episode_text:
             self._episode_texts.append(episode_text)  # Phase H/I accumulation
 
+        if player_input.strip() != "(campaign start)":
+            self._recorded_turns.append(
+                _RecordedTurn(
+                    turn=turn,
+                    player_input=player_input,
+                    speaker=speaker,
+                    episode_text=episode_text,
+                )
+            )
+            max_history = max(self._settings.session_window, 20)
+            if len(self._recorded_turns) > max_history:
+                self._recorded_turns = self._recorded_turns[-max_history:]
+
         if turn > self._turn_count:
             self._turn_count = turn
         self._save_progress_metadata()
@@ -304,7 +380,8 @@ class MemoryManager:
                 dm_response=episode_text or dm_response,
                 source_description=source_description,
                 campaign_name=campaign_name,
-            )
+            ),
+            turn=turn,
         )
         # Let fast/mocked coroutines start (and finish if non-blocking) on this tick
         # while allowing slow Graphiti extraction to continue in the background.
@@ -623,6 +700,46 @@ class MemoryManager:
     # Resets
     # ------------------------------------------------------------------
 
+    async def undo_last_turn(self) -> dict | None:
+        """Pop the last player+DM exchange and cancel any pending Graphiti ingestion.
+
+        Returns a metadata dict describing the removed turn, or ``None`` if
+        there is no reversible turn in the session window.
+        """
+        assert self._session is not None, "Call load() before undo_last_turn()"
+        popped = self._session.pop_last_turn()
+        if popped is None:
+            return None
+
+        user_msg, assistant_msg = popped
+        recorded = self._recorded_turns.pop() if self._recorded_turns else None
+        if recorded is not None:
+            ingestion_cancelled = await self._cancel_pending_ingestion(recorded.turn)
+            if (
+                recorded.episode_text
+                and self._episode_texts
+                and self._episode_texts[-1] == recorded.episode_text
+            ):
+                self._episode_texts.pop()
+            if self._turn_count == recorded.turn:
+                self._turn_count = max(0, self._turn_count - 1)
+                self._save_progress_metadata()
+            return {
+                "player_input": recorded.player_input,
+                "speaker": recorded.speaker,
+                "dm_response": assistant_msg.get("content", ""),
+                "turn": recorded.turn,
+                "ingestion_cancelled": ingestion_cancelled,
+            }
+
+        return {
+            "player_input": user_msg.get("content", ""),
+            "speaker": None,
+            "dm_response": assistant_msg.get("content", ""),
+            "turn": None,
+            "ingestion_cancelled": False,
+        }
+
     def reset_session(self) -> None:
         """Clear the short-term session window.
 
@@ -631,6 +748,7 @@ class MemoryManager:
         """
         assert self._session is not None, "Call load() before reset_session()"
         self._session.clear()
+        self._recorded_turns.clear()
 
     async def full_reset(self) -> None:
         """Wipe both the session window and the Kuzu knowledge graph.
@@ -648,6 +766,7 @@ class MemoryManager:
         """
         await self.flush_pending()
         self.reset_session()
+        self._pending_ingestions.clear()
         self._episode_texts = []
         self._prior_raptor_episodes = []
         self._raptor_includes_current_buffer = False

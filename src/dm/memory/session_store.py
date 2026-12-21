@@ -56,6 +56,28 @@ class SessionStore:
         """Return a copy of the current message window."""
         return list(self._messages)
 
+    def pop_last_turn(self) -> tuple[dict[str, str], dict[str, str]] | None:
+        """Remove and return the last ``(user, assistant)`` exchange, if reversible.
+
+        Refuses to remove the synthetic ``"(campaign start)"`` turn or partial
+        non-exchange entries.
+        """
+        if len(self._messages) < 2:
+            return None
+        user_msg = self._messages[-2]
+        assistant_msg = self._messages[-1]
+        if user_msg.get("role") != "user" or assistant_msg.get("role") != "assistant":
+            return None
+        if user_msg.get("content", "").strip() == "(campaign start)":
+            return None
+        del self._messages[-2:]
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(
+            json.dumps(self._messages, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return user_msg, assistant_msg
+
     def clear(self) -> None:
         """Empty the session window and overwrite the file with an empty list."""
         self._messages = []

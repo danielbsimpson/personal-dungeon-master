@@ -572,3 +572,109 @@ class TestEmbeddingAndCompressionSettings:
             assert mock_compress.await_count == 1
             assert "Compressed segment" in prompt_on
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ticket #12 — /undo and /retry turn recovery & background cancellation
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestUndoTurnRecovery:
+    def test_session_store_pop_last_turn_persists_and_guards_start(
+        self, tmp_path: Path
+    ) -> None:
+        store = SessionStore(tmp_path, window=10)
+        assert store.pop_last_turn() is None
+
+        store.append("user", "(campaign start)")
+        store.append("assistant", "Opening scene.")
+        assert store.pop_last_turn() is None
+        assert len(store.messages()) == 2
+
+        store.append("user", "[Mira] I inspect the chest.")
+        store.append("assistant", "It is trapped!")
+        popped = store.pop_last_turn()
+        assert popped == (
+            {"role": "user", "content": "[Mira] I inspect the chest."},
+            {"role": "assistant", "content": "It is trapped!"},
+        )
+        assert len(store.messages()) == 2
+
+        reloaded = SessionStore(tmp_path, window=10)
+        reloaded.load()
+        assert len(reloaded.messages()) == 2
+
+    async def test_undo_cancels_inflight_graph_ingestion_and_removes_episode(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        manager, mock_graph = _make_manager(tmp_path)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        completed_turns: list[str] = []
+
+        async def _slow_add_episode(*, name, **_kwargs) -> None:
+            started.set()
+            await release.wait()
+            completed_turns.append(name)
+
+        mock_graph.add_episode = AsyncMock(side_effect=_slow_add_episode)
+
+        await manager.record_turn("I steal the crown", "Hallucinated chaos", turn=1, speaker="Aldric")
+        await started.wait()
+
+        undone = await manager.undo_last_turn()
+        assert undone is not None
+        assert undone["player_input"] == "I steal the crown"
+        assert undone["speaker"] == "Aldric"
+        assert undone["ingestion_cancelled"] is True
+        assert manager.session_messages() == []
+        assert manager._episode_texts == []
+        assert manager.turn_count == 0
+
+        release.set()
+        await manager.flush_pending()
+        assert completed_turns == []
+
+    async def test_undo_skips_queued_ingestion_without_affecting_earlier_or_later_turns(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        manager, mock_graph = _make_manager(tmp_path)
+        t1_started = asyncio.Event()
+        release_t1 = asyncio.Event()
+        ingested: list[str] = []
+
+        async def _add_episode(*, name, **_kwargs) -> None:
+            if name == "turn_1":
+                t1_started.set()
+                await release_t1.wait()
+            ingested.append(name)
+
+        mock_graph.add_episode = AsyncMock(side_effect=_add_episode)
+
+        await manager.record_turn("Turn 1", "Reply 1", turn=1)
+        await t1_started.wait()
+        await manager.record_turn("Turn 2 bad", "Hallucination", turn=2)
+
+        undone = await manager.undo_last_turn()
+        assert undone is not None
+        assert undone["turn"] == 2
+        assert undone["ingestion_cancelled"] is True
+
+        # Now record a replacement turn while turn 1 is still running.
+        await manager.record_turn("Turn 2 good", "Good reply", turn=2)
+
+        release_t1.set()
+        await manager.flush_pending()
+        assert ingested == ["turn_1", "turn_2"]
+        msgs = manager.session_messages()
+        assert [m["content"] for m in msgs] == [
+            "Turn 1",
+            "Reply 1",
+            "Turn 2 good",
+            "Good reply",
+        ]
+
+

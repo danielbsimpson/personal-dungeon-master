@@ -1016,3 +1016,124 @@ console.log(JSON.stringify({ afterFirstSend, afterDuplicate, afterDone }));
     }
 
 
+# ---------------------------------------------------------------------------
+# Ticket #12 — /retry and /undo turn recovery in Web UI
+# ---------------------------------------------------------------------------
+
+
+def test_command_undo_and_retry_empty_and_active(session_client):
+    client, sid = session_client
+    from src.interface.web import _sessions
+
+    dm = _sessions[sid].dm
+    dm.undo_last_turn = AsyncMock(
+        side_effect=[
+            None,
+            {
+                "player_input": "I search the desk.",
+                "speaker": "Aldric",
+                "dm_response": "Old reply.",
+                "turn": 2,
+                "ingestion_cancelled": True,
+            },
+        ]
+    )
+    dm.retry_last_turn = AsyncMock(
+        side_effect=[
+            None,
+            {
+                "player_input": "I open the door.",
+                "speaker": "Aldric",
+                "dm_response": "Old reply.",
+                "turn": 2,
+                "ingestion_cancelled": True,
+                "response": "A cool breeze greets you.",
+            },
+        ]
+    )
+
+    r_undo_empty = client.post(f"/session/{sid}/command", json={"command": "undo"})
+    assert r_undo_empty.status_code == 200
+    assert r_undo_empty.json()["data"]["undone"] is False
+
+    r_undo = client.post(f"/session/{sid}/command", json={"command": "undo"})
+    assert r_undo.status_code == 200
+    assert r_undo.json()["data"]["undone"] is True
+    assert r_undo.json()["data"]["ingestion_cancelled"] is True
+
+    r_retry_empty = client.post(f"/session/{sid}/command", json={"command": "retry"})
+    assert r_retry_empty.status_code == 200
+    assert r_retry_empty.json()["data"]["retried"] is False
+
+    r_retry = client.post(f"/session/{sid}/command", json={"command": "retry"})
+    assert r_retry.status_code == 200
+    assert r_retry.json()["data"]["retried"] is True
+    assert r_retry.json()["data"]["response"] == "A cool breeze greets you."
+
+
+def test_websocket_retry_regenerates_last_turn_and_handles_empty():
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_real_dm_session(
+        [
+            ["Hallucinated response."],
+            ["Corrected ", "response."],
+        ],
+        session_id="ws-retry-sid",
+    )
+    _sessions[sid] = session
+    # Wire real undo behavior against a simple list for the test
+    history: list[dict] = []
+
+    async def _rec(player_input, dm_response, turn, speaker=None):
+        history.append({"player_input": player_input, "dm_response": dm_response, "turn": turn, "speaker": speaker})
+
+    async def _undo():
+        if not history:
+            return None
+        last = history.pop()
+        return {**last, "ingestion_cancelled": True}
+
+    session.memory.record_turn = AsyncMock(side_effect=_rec)
+    session.memory.undo_last_turn = AsyncMock(side_effect=_undo)
+
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                assert ws.receive_json()["type"] == "state"
+
+                # Retry before any turn gives graceful feedback.
+                ws.send_json({"type": "retry"})
+                empty_evt = ws.receive_json()
+                assert empty_evt["type"] == "retry_result"
+                assert empty_evt["retried"] is False
+                assert ws.receive_json()["type"] == "done"
+
+                # Play turn 1
+                ws.send_json({"type": "message", "content": "I knock softly."})
+                assert ws.receive_json() == {"type": "token", "content": "Hallucinated response."}
+                assert ws.receive_json()["type"] == "state"
+                assert ws.receive_json()["type"] == "done"
+
+                # Retry turn 1
+                ws.send_json({"type": "retry"})
+                started = ws.receive_json()
+                assert started["type"] == "retry_started"
+                assert started["player_input"] == "I knock softly."
+                assert started["ingestion_cancelled"] is True
+                tokens = []
+                while True:
+                    evt = ws.receive_json()
+                    if evt["type"] == "token":
+                        tokens.append(evt["content"])
+                    elif evt["type"] == "done":
+                        break
+                assert "".join(tokens) == "Corrected response."
+                assert len(history) == 1
+                assert history[0]["dm_response"] == "Corrected response."
+    finally:
+        _sessions.pop(sid, None)
+
+
+

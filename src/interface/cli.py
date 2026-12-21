@@ -74,6 +74,8 @@ _COMMANDS: dict[str, str] = {
     "/scene [next|<n>]": "Show current scene or advance to the next/numbered scene",
     "/combat [start|end|toggle]": "Enter, exit, or toggle combat mode",
     "/save": "Explicitly save the session state",
+    "/retry": "Regenerate the last DM response for the same player input",
+    "/undo": "Remove the last player+DM exchange from the session window",
     "/reset": "Wipe the session window (graph preserved)",
     "/fullreset": "Wipe session window AND knowledge graph (restart campaign)",
     "/roll <expr>": "Roll dice  e.g. /roll d20+3  /roll 2d6",
@@ -1036,6 +1038,31 @@ async def run_session(
             if lower == "/save":
                 # Session auto-saves on every turn; this is an explicit confirm.
                 console.print("[green]Session saved.[/green]")
+                continue
+
+            if lower == "/undo":
+                undone = await dm.undo_last_turn()
+                if undone is None:
+                    console.print("[yellow]Nothing to undo — no prior turn to revert.[/yellow]")
+                else:
+                    note = (
+                        " (pending memory ingestion cancelled)"
+                        if undone.get("ingestion_cancelled")
+                        else ""
+                    )
+                    console.print(f"[yellow]Undid the last turn{note}.[/yellow]")
+                continue
+
+            if lower == "/retry":
+                undone = await dm.undo_last_turn()
+                if undone is None:
+                    console.print("[yellow]Nothing to retry — no prior turn to regenerate.[/yellow]")
+                    continue
+                console.print("[dim]Retrying last turn…[/dim]")
+                await _stream_dm_response_two_phase(
+                    dm, undone["player_input"], undone.get("speaker")
+                )
+                _print_memory_warnings(memory)
                 continue
 
             if lower == "/reset":
