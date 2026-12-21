@@ -23,6 +23,9 @@ const state = {
   thinkingEl: null,
   currentDmBubble: null,   // the <div> receiving streaming tokens
   turnHistory: [],         // [{ playerEl, dmEls }] for /undo and /retry UI sync
+  partyDetails: [],
+  activeCharacter: '',
+  queuedManualRolls: [],
   personalities: [],
   selectedPersonality: 'The Sage',
   avatar: null,            // DmAvatar or FallbackAvatar instance
@@ -57,8 +60,16 @@ const interruptBtn      = $('interrupt-btn');
 const personalityLabel  = $('personality-label');
 const switchBtn         = $('switch-personality-btn');
 const sceneImage        = $('scene-image');
+const sceneImageWrap    = $('scene-image-wrap');
 const imageCaption      = $('image-caption');
 const statusPanel       = $('status-panel');
+const partySwitcher     = $('party-switcher');
+const activeCharSheet   = $('active-char-sheet');
+const toggleSidebarBtn  = $('toggle-sidebar-btn');
+const queuedRollsBar    = $('queued-rolls-bar');
+const rollToChatToggle  = $('roll-to-chat-toggle');
+const sidebarDiceExpr   = $('sidebar-dice-expr');
+const sidebarDiceBtn    = $('sidebar-dice-roll-btn');
 const chatHeader        = $('chat-header');
 const modeBadge         = $('mode-badge');
 const activeCharBadge   = $('active-character-badge');
@@ -71,6 +82,11 @@ const inputModalTitle   = $('input-modal-title');
 const inputModalField   = $('input-modal-field');
 const inputModalCancel  = $('input-modal-cancel');
 const inputModalConfirm = $('input-modal-confirm');
+const confirmModalEl    = $('confirm-modal');
+const confirmTitleEl    = $('confirm-modal-title');
+const confirmMessageEl  = $('confirm-modal-message');
+const confirmCancelBtn  = $('confirm-modal-cancel');
+const confirmOkBtn      = $('confirm-modal-ok');
 
 /* ═══════════════════════════════════════════════════════════════
    INIT — fetch metadata and populate setup screen
@@ -279,9 +295,196 @@ function updateSessionHeader(info) {
     modeBadge.textContent = mode;
     modeBadge.classList.toggle('status-badge--combat', mode === 'COMBAT');
   }
-  if (activeCharBadge && info.active_character) {
-    activeCharBadge.textContent = info.active_character;
-    activeCharBadge.classList.remove('hidden');
+  if (info.active_character) {
+    state.activeCharacter = info.active_character;
+    if (activeCharBadge) {
+      activeCharBadge.textContent = info.active_character;
+      activeCharBadge.classList.remove('hidden');
+    }
+  }
+  if (Array.isArray(info.party_details) && info.party_details.length > 0) {
+    state.partyDetails = info.party_details;
+    renderPartySheet(state.partyDetails, state.activeCharacter);
+  }
+}
+
+function _hpFillClass(cur, max) {
+  if (!max || max <= 0) return 'hp-fill';
+  const ratio = cur / max;
+  if (ratio <= 0.25) return 'hp-fill hp-fill--low';
+  if (ratio <= 0.55) return 'hp-fill hp-fill--mid';
+  return 'hp-fill';
+}
+
+function renderPartySheet(partyDetails, activeName) {
+  if (!Array.isArray(partyDetails) || partyDetails.length === 0) return;
+  const active = partyDetails.find(c => c.name === activeName) || partyDetails[0];
+
+  if (partySwitcher) {
+    partySwitcher.innerHTML = partyDetails.map(char => {
+      const cur = char.hit_points != null ? char.hit_points : 0;
+      const max = char.max_hit_points != null ? char.max_hit_points : cur;
+      const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((cur / max) * 100))) : 100;
+      const isActive = char.name === active.name;
+      const tempTag = char.temp_hp > 0 ? ` +${char.temp_hp}` : '';
+      return `
+        <button type="button" class="party-tab${isActive ? ' active' : ''}" data-party-name="${escapeHtml(char.name)}">
+          <div class="party-tab-top">
+            <span class="party-tab-name">${escapeHtml(char.name)}</span>
+            <span class="party-tab-hp">${cur}/${max}${tempTag}</span>
+          </div>
+          <div class="hp-bar"><div class="${_hpFillClass(cur, max)}" style="width:${pct}%"></div></div>
+        </button>
+      `;
+    }).join('');
+    if (typeof partySwitcher.querySelectorAll === 'function') {
+      partySwitcher.querySelectorAll('.party-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.partyName;
+          if (target) runCommand({ command: 'party', party: target });
+        });
+      });
+    }
+  }
+
+  if (activeCharSheet) {
+    const s = active.ability_scores || {};
+    const cur = active.hit_points != null ? active.hit_points : 0;
+    const max = active.max_hit_points != null ? active.max_hit_points : cur;
+    const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((cur / max) * 100))) : 100;
+    const tempPart = active.temp_hp > 0 ? ` (+${active.temp_hp} temp)` : '';
+    const slotEntries = active.max_spell_slots || active.spell_slots || {};
+    const slotKeys = Object.keys(slotEntries);
+    const slotsHtml = slotKeys.length > 0
+      ? `<div class="sidebar-subheading">Spell Slots</div>` +
+        slotKeys.map(k => {
+          const sCur = active.spell_slots && active.spell_slots[k] != null ? active.spell_slots[k] : 0;
+          const sMax = active.max_spell_slots && active.max_spell_slots[k] != null ? active.max_spell_slots[k] : sCur;
+          return `
+            <div class="slot-row">
+              <span>${escapeHtml(k)}</span>
+              <span class="slot-controls">
+                <button type="button" class="sheet-mini-btn" data-slot-cmd="${escapeHtml(k)} use">−</button>
+                <strong>${sCur}/${sMax}</strong>
+                <button type="button" class="sheet-mini-btn" data-slot-cmd="${escapeHtml(k)} restore">+</button>
+              </span>
+            </div>
+          `;
+        }).join('')
+      : '';
+
+    const conditions = Array.isArray(active.conditions) ? active.conditions : [];
+    const condHtml = `
+      <div class="sidebar-subheading">Conditions</div>
+      <div class="cond-list">
+        ${conditions.length > 0
+          ? conditions.map(c => `
+              <span class="cond-chip">${escapeHtml(c)}<button type="button" data-remove-cond="${escapeHtml(c)}" aria-label="Remove ${escapeHtml(c)}">×</button></span>
+            `).join('')
+          : '<span class="sheet-empty">None</span>'}
+      </div>
+      <form class="sheet-inline-form" id="cond-add-form">
+        <input id="cond-add-input" type="text" placeholder="Add condition…" aria-label="Add condition" />
+        <button type="submit" class="sheet-mini-btn">+</button>
+      </form>
+    `;
+
+    const equip = Array.isArray(active.equipment) ? active.equipment : [];
+    const invItems = equip.map(e => (typeof e === 'string' ? e : (e.item || e.name || ''))).filter(Boolean);
+    const invHtml = `
+      <div class="sidebar-subheading">Gold &amp; Equipment (${active.gold != null ? active.gold : 0} gp)</div>
+      <ul class="inv-list">
+        ${invItems.length > 0
+          ? invItems.map(item => `
+              <li class="inv-item">
+                <span>${escapeHtml(item)}</span>
+                <button type="button" data-remove-loot="${escapeHtml(item)}" aria-label="Remove ${escapeHtml(item)}">×</button>
+              </li>
+            `).join('')
+          : '<li class="sheet-empty">Empty</li>'}
+      </ul>
+      <form class="sheet-inline-form" id="loot-add-form">
+        <input id="loot-add-input" type="text" placeholder="Add item or 10 gp…" aria-label="Add loot" />
+        <button type="submit" class="sheet-mini-btn">+</button>
+      </form>
+    `;
+
+    activeCharSheet.innerHTML = `
+      <div class="sheet-card">
+        <div class="sheet-char-title">${escapeHtml(active.name)}</div>
+        <div class="sheet-char-sub">${escapeHtml(active.race || '')} ${escapeHtml(active.character_class || '')}${active.subclass ? ' (' + escapeHtml(active.subclass) + ')' : ''} · L${active.level || 1}</div>
+        <div class="sidebar-subheading">HP ${cur}/${max}${tempPart}</div>
+        <div class="hp-bar hp-bar--lg"><div class="${_hpFillClass(cur, max)}" style="width:${pct}%"></div></div>
+        <div class="hp-controls">
+          <button type="button" class="sheet-mini-btn" data-hp-cmd="-5">−5</button>
+          <button type="button" class="sheet-mini-btn" data-hp-cmd="-1">−1</button>
+          <button type="button" class="sheet-mini-btn" data-hp-cmd="+1">+1</button>
+          <button type="button" class="sheet-mini-btn" data-hp-cmd="+5">+5</button>
+          <button type="button" class="sheet-mini-btn" id="hp-temp-btn">Temp</button>
+          <button type="button" class="sheet-mini-btn" data-rest-cmd="short">Short</button>
+          <button type="button" class="sheet-mini-btn" data-rest-cmd="long">Long</button>
+        </div>
+        <div class="sheet-stats-row">
+          <div class="sheet-stat-box"><span>AC</span><strong>${active.armor_class != null ? active.armor_class : '—'}</strong></div>
+          <div class="sheet-stat-box"><span>SPD</span><strong>${active.speed != null ? active.speed : '—'}</strong></div>
+          <div class="sheet-stat-box"><span>PROF</span><strong>+${active.proficiency_bonus != null ? active.proficiency_bonus : 0}</strong></div>
+          <div class="sheet-stat-box"><span>PP</span><strong>${active.passive_perception != null ? active.passive_perception : '—'}</strong></div>
+        </div>
+        <div class="sheet-abilities">
+          ${[['STR','strength'],['DEX','dexterity'],['CON','constitution'],['INT','intelligence'],['WIS','wisdom'],['CHA','charisma']].map(([lbl, key]) => `
+            <div class="sheet-stat-box"><span>${lbl}</span><strong>${s[key] != null ? s[key] : '—'}</strong></div>
+          `).join('')}
+        </div>
+        ${slotsHtml}
+        ${condHtml}
+        ${invHtml}
+      </div>
+    `;
+
+    // Wire interactive sheet controls
+    if (typeof activeCharSheet.querySelectorAll === 'function') {
+      activeCharSheet.querySelectorAll('[data-hp-cmd]').forEach(btn => {
+        btn.addEventListener('click', () => runCommand({ command: 'hp', hp: btn.dataset.hpCmd }));
+      });
+      activeCharSheet.querySelectorAll('[data-rest-cmd]').forEach(btn => {
+        btn.addEventListener('click', () => runCommand({ command: 'rest', rest: btn.dataset.restCmd }));
+      });
+      activeCharSheet.querySelectorAll('[data-slot-cmd]').forEach(btn => {
+        btn.addEventListener('click', () => runCommand({ command: 'slot', slot: btn.dataset.slotCmd }));
+      });
+      activeCharSheet.querySelectorAll('[data-remove-cond]').forEach(btn => {
+        btn.addEventListener('click', () => runCommand({ command: 'condition', condition: `remove ${btn.dataset.removeCond}` }));
+      });
+      activeCharSheet.querySelectorAll('[data-remove-loot]').forEach(btn => {
+        btn.addEventListener('click', () => runCommand({ command: 'loot', loot: `remove ${btn.dataset.removeLoot}` }));
+      });
+    }
+    const tempBtn = activeCharSheet.querySelector ? activeCharSheet.querySelector('#hp-temp-btn') : null;
+    if (tempBtn) {
+      tempBtn.addEventListener('click', () => {
+        promptModal('Set Temporary HP', 'e.g. 5 (or 0 to clear)', val => {
+          runCommand({ command: 'hp', hp: `temp ${val}` });
+        });
+      });
+    }
+    const condForm = activeCharSheet.querySelector ? activeCharSheet.querySelector('#cond-add-form') : null;
+    if (condForm) {
+      condForm.addEventListener('submit', e => {
+        e.preventDefault();
+        const inp = condForm.querySelector('#cond-add-input');
+        const val = inp ? inp.value.trim() : '';
+        if (val) runCommand({ command: 'condition', condition: `add ${val}` });
+      });
+    }
+    const lootForm = activeCharSheet.querySelector ? activeCharSheet.querySelector('#loot-add-form') : null;
+    if (lootForm) {
+      lootForm.addEventListener('submit', e => {
+        e.preventDefault();
+        const inp = lootForm.querySelector('#loot-add-input');
+        const val = inp ? inp.value.trim() : '';
+        if (val) runCommand({ command: 'loot', loot: `add ${val}` });
+      });
+    }
   }
 }
 
@@ -580,24 +783,85 @@ function scrollToBottom() {
 /* ═══════════════════════════════════════════════════════════════
    PLAYER INPUT
 ═══════════════════════════════════════════════════════════════ */
+function autoResizeInput() {
+  if (!playerInput || !playerInput.style) return;
+  playerInput.style.height = 'auto';
+  const next = Math.min(playerInput.scrollHeight || 40, 160);
+  playerInput.style.height = `${next}px`;
+}
+
+function renderQueuedRolls() {
+  if (!queuedRollsBar) return;
+  if (state.queuedManualRolls.length === 0) {
+    queuedRollsBar.classList.add('hidden');
+    queuedRollsBar.innerHTML = '';
+    return;
+  }
+  queuedRollsBar.classList.remove('hidden');
+  queuedRollsBar.innerHTML = state.queuedManualRolls.map((r, idx) => `
+    <span class="queued-roll-chip">
+      🎲 ${escapeHtml(r.label)} d${r.die}: <strong>${r.total}</strong>
+      <button type="button" data-drop-roll="${idx}" aria-label="Remove queued roll">×</button>
+    </span>
+  `).join('');
+  if (typeof queuedRollsBar.querySelectorAll === 'function') {
+    queuedRollsBar.querySelectorAll('[data-drop-roll]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.dropRoll, 10);
+        state.queuedManualRolls.splice(i, 1);
+        renderQueuedRolls();
+      });
+    });
+  }
+}
+
 function sendMessage() {
   if (!playerInput) return;
   const text = playerInput.value.trim();
   if (!text || state.streaming || state.pending || state.awaitingRoll) return;
   if (/^\/undo$/i.test(text)) {
     playerInput.value = '';
+    autoResizeInput();
     runCommand({ command: 'undo' });
     return;
   }
   if (/^\/retry$/i.test(text)) {
     playerInput.value = '';
+    autoResizeInput();
     triggerRetry();
+    return;
+  }
+  if (/^\/graph\s+(.+)$/i.test(text)) {
+    const entity = text.slice(6).trim();
+    playerInput.value = '';
+    autoResizeInput();
+    runCommand({ command: 'graph', entity });
+    return;
+  }
+  if (/^\/party(?:\s+.*)?$/i.test(text)) {
+    const arg = text.slice(6).trim();
+    playerInput.value = '';
+    autoResizeInput();
+    runCommand({ command: 'party', party: arg || null });
+    return;
+  }
+  if (/^\/reset$/i.test(text)) {
+    playerInput.value = '';
+    autoResizeInput();
+    confirmReset();
+    return;
+  }
+  if (/^\/fullreset$/i.test(text)) {
+    playerInput.value = '';
+    autoResizeInput();
+    confirmFullReset();
     return;
   }
   if (/^\/combat(?:\s+.*)?$/i.test(text)) {
     const arg = text.slice(7).trim();
     runCommand({ command: 'combat', combat: arg || 'toggle' });
     playerInput.value = '';
+    autoResizeInput();
     return;
   }
   const stateCmdMatch = text.match(/^\/(hp|slot|condition|rest|loot)(?:\s+(.*))?$/i);
@@ -606,6 +870,7 @@ function sendMessage() {
     const arg = (stateCmdMatch[2] || '').trim();
     runCommand({ command: cmd, [cmd]: arg });
     playerInput.value = '';
+    autoResizeInput();
     return;
   }
   appendPlayerMessage(text);
@@ -614,17 +879,49 @@ function sendMessage() {
   if (interruptBtn) interruptBtn.classList.remove('hidden');
   if (sendBtn) sendBtn.classList.add('hidden');
   showThinkingIndicator('DM is thinking…');
-  sendWs({ type: 'message', content: text });
+  const payload = { type: 'message', content: text };
+  if (state.queuedManualRolls.length > 0) {
+    payload.manual_rolls = state.queuedManualRolls.slice();
+    state.queuedManualRolls = [];
+    renderQueuedRolls();
+  }
+  sendWs(payload);
   playerInput.value = '';
+  autoResizeInput();
 }
 
 if (sendBtn) sendBtn.addEventListener('click', sendMessage);
-if (playerInput) playerInput.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
-});
+if (playerInput) {
+  playerInput.addEventListener('input', autoResizeInput);
+  playerInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  });
+}
 if (interruptBtn) interruptBtn.addEventListener('click', () => {
   sendWs({ type: 'interrupt' });
 });
+if (toggleSidebarBtn && gameScreen) {
+  toggleSidebarBtn.addEventListener('click', () => {
+    gameScreen.classList.toggle('sidebar-collapsed');
+  });
+}
+if (_hasDom && typeof document.querySelectorAll === 'function') {
+  document.querySelectorAll('.die-btn').forEach(btn => {
+    btn.addEventListener('click', () => handleRoll(btn.dataset.expr));
+  });
+}
+if (sidebarDiceBtn && sidebarDiceExpr) {
+  const triggerSidebarRoll = () => {
+    const expr = sidebarDiceExpr.value.trim();
+    if (!expr) return;
+    handleRoll(expr);
+    sidebarDiceExpr.value = '';
+  };
+  sidebarDiceBtn.addEventListener('click', triggerSidebarRoll);
+  sidebarDiceExpr.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); triggerSidebarRoll(); }
+  });
+}
 
 function triggerRetry() {
   if (state.streaming || state.pending || state.awaitingRoll) return;
@@ -653,16 +950,35 @@ function setInputEnabled(enabled) {
 if (_hasDom) document.querySelectorAll('.quick-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const cmd = btn.dataset.cmd;
-    if (cmd === 'roll')  return promptModal('Roll Dice', 'e.g. d20+3 or 2d6', handleRoll);
-    if (cmd === 'rules') return promptModal('Rules Lookup', 'e.g. grapple, concentration', handleRules);
-    if (cmd === 'status')  runCommand({ command: 'status' });
-    if (cmd === 'journal') runCommand({ command: 'journal' });
-    if (cmd === 'scene')   runCommand({ command: 'scene' });
-    if (cmd === 'combat')  runCommand({ command: 'combat', combat: 'toggle' });
-    if (cmd === 'retry')   triggerRetry();
-    if (cmd === 'undo')    runCommand({ command: 'undo' });
+    if (cmd === 'roll')      return promptModal('Roll Dice', 'e.g. d20+3 or 2d6', handleRoll);
+    if (cmd === 'rules')     return promptModal('Rules Lookup', 'e.g. grapple, concentration', handleRules);
+    if (cmd === 'graph')     return promptModal('Graph Search', 'Entity name (NPC, item, place)', entity => runCommand({ command: 'graph', entity }));
+    if (cmd === 'status')    runCommand({ command: 'status' });
+    if (cmd === 'journal')   runCommand({ command: 'journal' });
+    if (cmd === 'scene')     runCommand({ command: 'scene' });
+    if (cmd === 'combat')    runCommand({ command: 'combat', combat: 'toggle' });
+    if (cmd === 'retry')     triggerRetry();
+    if (cmd === 'undo')      runCommand({ command: 'undo' });
+    if (cmd === 'reset')     confirmReset();
+    if (cmd === 'fullreset') confirmFullReset();
   });
 });
+
+function confirmReset() {
+  openConfirmModal(
+    'Reset Session Window',
+    'Clear the short-term conversation window? Your knowledge graph, scene progress, and character state are preserved.',
+    () => runCommand({ command: 'reset' }),
+  );
+}
+
+function confirmFullReset() {
+  openConfirmModal(
+    'Full Campaign Reset',
+    'Wipe session history, knowledge graph, summaries, scene progress, and live character state? This restarts the campaign from Scene 1.',
+    () => runCommand({ command: 'fullreset' }),
+  );
+}
 
 async function runCommand(body) {
   try {
@@ -683,7 +999,14 @@ function handleRoll(expr) { runCommand({ command: 'roll', expr }); }
 function handleRules(topic) { runCommand({ command: 'rules', topic }); }
 
 function renderCommandResult(data) {
+  if (data.ui_state) {
+    updateSessionHeader(data.ui_state);
+  }
   if (data.command === 'status') {
+    if (Array.isArray(data.party) && data.party.length > 0) {
+      state.partyDetails = data.party;
+      renderPartySheet(data.party, state.activeCharacter);
+    }
     appendStatusCard(data.data);
   } else if (data.command === 'journal') {
     appendJournalCard(data.data);
@@ -691,9 +1014,14 @@ function renderCommandResult(data) {
     appendGraphCard(data.entity, data.data);
   } else if (data.command === 'roll') {
     appendRollCard(data.data);
+    if (rollToChatToggle && rollToChatToggle.checked && data.data) {
+      state.queuedManualRolls.push(data.data);
+      renderQueuedRolls();
+    }
   } else if (data.command === 'rules') {
     appendInfoCard(`Rules: ${data.topic}`, renderMarkdown(data.data));
   } else if (data.command === 'reset') {
+    state.turnHistory = [];
     addSystemMsg('Session window cleared.');
   } else if (data.command === 'undo') {
     if (data.data && data.data.undone) {
@@ -719,7 +1047,17 @@ function renderCommandResult(data) {
       addSystemMsg((data.data && data.data.message) || 'Nothing to retry.');
     }
   } else if (data.command === 'fullreset') {
+    state.turnHistory = [];
+    state.queuedManualRolls = [];
+    renderQueuedRolls();
+    if (chatLog) chatLog.innerHTML = '';
     addSystemMsg('Full reset complete. Knowledge graph wiped.');
+    if (state.ws) {
+      const oldWs = state.ws;
+      state.ws = null;
+      oldWs.close();
+      connectWs();
+    }
   } else if (data.command === 'personality') {
     const p = data.data;
     personalityLabel.textContent = p.name;
@@ -904,10 +1242,39 @@ if (inputModalCancel) inputModalCancel.addEventListener('click', () => { inputMo
 if (inputModalField) inputModalField.addEventListener('keydown', e => { if (e.key === 'Enter') submitInputModal(); });
 if (inputModal) inputModal.addEventListener('click', e => { if (e.target === inputModal) { inputModal.classList.add('hidden'); _inputModalCallback = null; } });
 
+let _confirmCallback = null;
+
+function openConfirmModal(title, message, onConfirm) {
+  if (!confirmModalEl) {
+    if (onConfirm) onConfirm();
+    return;
+  }
+  confirmTitleEl.textContent = title;
+  confirmMessageEl.textContent = message;
+  _confirmCallback = onConfirm;
+  confirmModalEl.classList.remove('hidden');
+}
+
+function closeConfirmModal() {
+  if (confirmModalEl) confirmModalEl.classList.add('hidden');
+  _confirmCallback = null;
+}
+
+if (confirmCancelBtn) confirmCancelBtn.addEventListener('click', closeConfirmModal);
+if (confirmOkBtn) confirmOkBtn.addEventListener('click', () => {
+  const cb = _confirmCallback;
+  closeConfirmModal();
+  if (cb) cb();
+});
+if (confirmModalEl) confirmModalEl.addEventListener('click', e => {
+  if (e.target === confirmModalEl) closeConfirmModal();
+});
+
 /* ═══════════════════════════════════════════════════════════════
    SCENE IMAGE (Phase 13 hook)
 ═══════════════════════════════════════════════════════════════ */
 function showSceneImage(url, caption) {
+  if (sceneImageWrap) sceneImageWrap.classList.remove('hidden');
   sceneImage.classList.remove('visible');
   sceneImage.onload = () => sceneImage.classList.add('visible');
   sceneImage.src = url;
@@ -1255,6 +1622,7 @@ if (typeof module !== 'undefined' && module.exports) {
     state,
     escapeHtml,
     renderMarkdown,
+    renderPartySheet,
     createDmAvatar,
     FallbackAvatar,
     DmAvatar,

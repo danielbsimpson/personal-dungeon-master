@@ -57,6 +57,7 @@ from src.dm.dungeon_master import DungeonMaster
 from src.dm.memory.character_state import CharacterLiveState, effective_inventory
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DEFAULT_PERSONALITY, PERSONALITIES, get_personality
+from src.interface.cli import _match_party_member, parse_speaker
 from src.llm.factory import create_provider
 from src.rules.loader import RulesReference, load_rules
 from src.rules.reference import NarrativeState
@@ -297,25 +298,16 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
     cmd = body.command
 
     if cmd == "status":
-        get_state = getattr(session.dm, "get_character_state", None)
-        primary_state = get_state(session.campaign.character) if callable(get_state) else None
-        if not isinstance(primary_state, CharacterLiveState):
-            primary_state = None
-        chars = getattr(session.campaign, "characters", None)
-        if not isinstance(chars, list):
-            chars = [session.campaign.character]
-        party_states: dict[str, CharacterLiveState] = {}
-        get_party = getattr(session.dm, "party_live_states", None)
-        if callable(get_party):
-            raw_party_states = get_party()
-            if isinstance(raw_party_states, dict):
-                party_states = {
-                    k: v for k, v in raw_party_states.items() if isinstance(v, CharacterLiveState)
-                }
+        party_payload = _party_sheet_payload(session.dm, fallback_campaign=session.campaign)
+        primary_data = (
+            party_payload[0]
+            if party_payload
+            else _character_to_dict(session.campaign.character, None)
+        )
         return {
             "command": "status",
-            "data": _character_to_dict(session.campaign.character, primary_state),
-            "party": _party_to_dict(chars, party_states),
+            "data": primary_data,
+            "party": party_payload,
         }
 
     if cmd in ("hp", "slot", "condition", "rest", "loot"):
@@ -332,7 +324,11 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             result = handler(value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"command": cmd, "data": result}
+        resp: dict = {"command": cmd, "data": result}
+        ui_state = _session_ui_state(session.dm)
+        if ui_state is not None:
+            resp["ui_state"] = ui_state
+        return resp
 
     if cmd == "journal":
         entities = await session.memory.get_entities()
@@ -372,7 +368,11 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
         else:
             await session.memory.full_reset()
         session.started = False
-        return {"command": "fullreset"}
+        resp_full: dict = {"command": "fullreset"}
+        ui_state = _session_ui_state(session.dm)
+        if ui_state is not None:
+            resp_full["ui_state"] = ui_state
+        return resp_full
 
     if cmd == "save":
         return {"command": "save"}
@@ -457,7 +457,11 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             result = session.dm.set_combat_mode(body.combat)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"command": "combat", "data": result}
+        resp_combat: dict = {"command": "combat", "data": result}
+        ui_state = _session_ui_state(session.dm)
+        if ui_state is not None:
+            resp_combat["ui_state"] = ui_state
+        return resp_combat
 
     if cmd == "party":
         characters = session.campaign.characters
@@ -469,15 +473,13 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
                 if 0 <= candidate < len(characters):
                     idx = candidate
             else:
-                low = target.lower()
-                for i, c in enumerate(characters):
-                    if c.name.lower() == low or c.name.lower().startswith(low):
-                        idx = i
-                        break
+                member = _match_party_member(characters, target)
+                if member is not None:
+                    idx = characters.index(member)
             if idx is None:
                 raise HTTPException(status_code=400, detail=f"No party member matches '{body.party}'")
             session.dm.set_active_character(idx)
-        return {
+        resp_party: dict = {
             "command": "party",
             "data": {
                 "active_character": session.dm.active_character.name,
@@ -485,6 +487,10 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
                 "party": [c.name for c in characters],
             },
         }
+        ui_state = _session_ui_state(session.dm)
+        if ui_state is not None:
+            resp_party["ui_state"] = ui_state
+        return resp_party
 
     raise HTTPException(status_code=400, detail=f"Unknown command: {cmd}")
 
@@ -563,10 +569,43 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
 
             if msg_type == "message":
                 player_input = msg.get("content", "").strip()
-                if player_input:
-                    last_degraded = await _stream_response(
-                        websocket, session, player_input, msg_queue, last_degraded
-                    )
+                if not player_input:
+                    continue
+
+                speaker: str | None = None
+                raw_chars = getattr(session.campaign, "characters", None)
+                if isinstance(raw_chars, list) and len(raw_chars) > 1:
+                    speaker_char, action = parse_speaker(player_input, raw_chars)
+                    if speaker_char is not None:
+                        session.dm.set_active_character(raw_chars.index(speaker_char))
+                        speaker = speaker_char.name
+                        player_input = action
+                        await _send_ui_state(websocket, session.dm)
+                    elif isinstance(msg.get("speaker"), str) and msg["speaker"].strip():
+                        matched = _match_party_member(raw_chars, msg["speaker"])
+                        if matched is not None:
+                            session.dm.set_active_character(raw_chars.index(matched))
+                            speaker = matched.name
+                            await _send_ui_state(websocket, session.dm)
+                        else:
+                            speaker = session.dm.active_character.name
+                    else:
+                        speaker = session.dm.active_character.name
+
+                manual_rolls_prefix = _format_manual_rolls_context(msg.get("manual_rolls"))
+                turn_input = (
+                    f"{manual_rolls_prefix}\n{player_input}"
+                    if manual_rolls_prefix
+                    else player_input
+                )
+                last_degraded = await _stream_response(
+                    websocket,
+                    session,
+                    turn_input,
+                    msg_queue,
+                    last_degraded,
+                    speaker=speaker,
+                )
             elif msg_type == "retry":
                 undone = await session.dm.undo_last_turn()
                 if undone is None:
@@ -769,13 +808,73 @@ def pending_rolls_emitted_check(frame_locals: dict) -> bool:
     return bool(frame_locals.get("roll_results"))
 
 
+def _format_manual_rolls_context(manual_rolls) -> str:
+    """Format optional player-submitted manual dice rolls for DM turn context."""
+    if not isinstance(manual_rolls, list) or not manual_rolls:
+        return ""
+    lines: list[str] = []
+    for entry in manual_rolls:
+        if not isinstance(entry, dict):
+            continue
+        total = entry.get("total")
+        if total is None or isinstance(total, bool):
+            continue
+        label = str(entry.get("label") or "roll").strip()
+        die = entry.get("die")
+        rolls = entry.get("rolls")
+        die_tag = f"d{die}" if die else "roll"
+        detail = (
+            f" [{', '.join(str(r) for r in rolls)}]"
+            if isinstance(rolls, list) and rolls
+            else ""
+        )
+        lines.append(f"[Player roll — {label} ({die_tag}){detail}: total {total}]")
+    return "\n".join(lines)
+
+
+def _party_sheet_payload(dm, *, fallback_campaign=None) -> list[dict]:
+    """Serialise live character sheets for every character in the party."""
+    campaign = getattr(dm, "campaign", None) or fallback_campaign
+    raw_chars = getattr(campaign, "characters", None)
+    if not isinstance(raw_chars, list):
+        return []
+    party_states: dict[str, CharacterLiveState] = {}
+    get_party = getattr(dm, "party_live_states", None)
+    if callable(get_party):
+        raw_states = get_party()
+        if isinstance(raw_states, dict):
+            party_states = {
+                k: v for k, v in raw_states.items() if isinstance(v, CharacterLiveState)
+            }
+    result: list[dict] = []
+    for char in raw_chars:
+        name = getattr(char, "name", None)
+        scores = getattr(char, "ability_scores", None)
+        if not isinstance(name, str) or scores is None:
+            continue
+        if not isinstance(getattr(scores, "strength", None), int):
+            continue
+        result.append(_character_to_dict(char, party_states.get(name)))
+    return result
+
+
 def _session_ui_state(dm) -> dict | None:
-    """Return narrative mode and active party state when *dm* exposes real values."""
+    """Return narrative mode, active character, and live party sheets."""
     state = getattr(dm, "narrative_state", None)
     if not isinstance(state, NarrativeState):
         return None
     active_char = getattr(dm, "active_character", None)
-    active_name = active_char.name if active_char is not None and isinstance(getattr(active_char, "name", None), str) else ""
+    active_name = (
+        active_char.name
+        if active_char is not None and isinstance(getattr(active_char, "name", None), str)
+        else ""
+    )
+    active_idx_raw = getattr(dm, "active_character_index", 0)
+    active_idx = (
+        active_idx_raw
+        if isinstance(active_idx_raw, int) and not isinstance(active_idx_raw, bool)
+        else 0
+    )
     campaign = getattr(dm, "campaign", None)
     raw_chars = getattr(campaign, "characters", None)
     party = (
@@ -783,12 +882,17 @@ def _session_ui_state(dm) -> dict | None:
         if isinstance(raw_chars, list)
         else []
     )
-    return {
+    payload: dict = {
         "narrative_state": state.value,
         "in_combat": state == NarrativeState.COMBAT,
         "active_character": active_name,
+        "active_character_index": active_idx,
         "party": party,
     }
+    party_details = _party_sheet_payload(dm)
+    if party_details:
+        payload["party_details"] = party_details
+    return payload
 
 
 async def _send_ui_state(websocket: WebSocket, dm) -> None:

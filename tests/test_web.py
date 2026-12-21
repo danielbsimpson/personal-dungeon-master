@@ -1136,4 +1136,356 @@ def test_websocket_retry_regenerates_last_turn_and_handles_empty():
         _sessions.pop(sid, None)
 
 
+# ---------------------------------------------------------------------------
+# Ticket #13 — live Character/Party sheet, party switching, session controls
+# ---------------------------------------------------------------------------
+
+
+def _make_party_web_session(tmp_path, chunks_by_call=None, *, session_id="party-web-sid"):
+    from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+    from src.dm.dungeon_master import DungeonMaster
+    from src.dm.memory.character_state import CharacterStateStore
+    from src.interface.web import SessionState
+    from src.rules.loader import RulesReference
+
+    aldric = Character(
+        name="Aldric Stormblade",
+        race="Human",
+        character_class="Fighter",
+        subclass="Champion",
+        level=3,
+        hit_points=28,
+        armor_class=16,
+        speed=30,
+        proficiency_bonus=2,
+        passive_perception=11,
+        equipment=[{"item": "Longsword"}, {"item": "15 gp"}],
+        ability_scores=AbilityScores(strength=16, dexterity=12, constitution=14),
+        raw_markdown="",
+    )
+    mira = Character(
+        name="Mira",
+        race="Elf",
+        character_class="Wizard",
+        level=3,
+        hit_points=18,
+        armor_class=12,
+        speed=30,
+        proficiency_bonus=2,
+        passive_perception=12,
+        spell_slots={"1st": 4, "2nd": 2},
+        equipment=[{"item": "Quarterstaff"}, {"item": "Spellbook"}],
+        ability_scores=AbilityScores(intelligence=16, wisdom=12, dexterity=14),
+        raw_markdown="",
+    )
+    campaign = ParsedCampaign(
+        summary="Party test campaign",
+        characters=[aldric, mira],
+        creatures=[],
+        scenes=["Scene 1"],
+        scene_titles=["Scene 1"],
+        raw_book="Scene 1",
+    )
+    rules = RulesReference(edition="5e", sections={"core": "core"})
+    store = CharacterStateStore(tmp_path)
+    store.sync_party(campaign.characters)
+
+    memory = MagicMock()
+    memory.campaign_progress = 0
+    memory.turn_count = 0
+    memory.session_messages = MagicMock(return_value=[])
+    memory.record_turn = AsyncMock()
+    memory.get_context = AsyncMock(return_value="")
+    memory.flush_pending = AsyncMock()
+    memory.is_degraded = False
+    memory.health_issues = {}
+    memory.consume_health_warnings = MagicMock(return_value=[])
+    memory.character_state = store
+    memory.memo_store = None
+    memory.search_entity = AsyncMock(return_value=[{"fact": "Mira studied at the Spire."}])
+    memory.reset_session = MagicMock()
+    memory.full_reset = AsyncMock()
+
+    seqs = list(chunks_by_call or [["Ok."]])
+    idx = 0
+
+    def _stream(_messages, **_kwargs):
+        nonlocal idx
+        seq = seqs[min(idx, len(seqs) - 1)]
+        idx += 1
+        return iter(seq)
+
+    llm = MagicMock()
+    llm.complete = MagicMock(return_value="Opening scene.")
+    llm.stream = MagicMock(side_effect=_stream)
+    llm.context_window = 4096
+
+    dm = DungeonMaster(llm=llm, campaign=campaign, rules=rules, memory=memory)
+    session = SessionState(dm=dm, memory=memory, campaign=campaign, rules=rules, started=True)
+    return session, session_id
+
+
+def test_party_switching_and_state_mutations_return_synced_ui_state(tmp_path):
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_party_web_session(tmp_path, session_id="party-sync-sid")
+    _sessions[sid] = session
+    try:
+        client = TestClient(app)
+        # Switch by first name
+        r_switch = client.post(
+            f"/session/{sid}/command", json={"command": "party", "party": "Mira"}
+        )
+        assert r_switch.status_code == 200
+        ui = r_switch.json()["ui_state"]
+        assert ui["active_character"] == "Mira"
+        assert ui["active_character_index"] == 1
+        assert [c["name"] for c in ui["party_details"]] == ["Aldric Stormblade", "Mira"]
+
+        # Switch back by 1-based number
+        r_num = client.post(
+            f"/session/{sid}/command", json={"command": "party", "party": "1"}
+        )
+        assert r_num.status_code == 200
+        assert r_num.json()["ui_state"]["active_character"] == "Aldric Stormblade"
+
+        # Mutate HP / condition / loot on active character and check ui_state stays synced
+        r_hp = client.post(f"/session/{sid}/command", json={"command": "hp", "hp": "-6"})
+        assert r_hp.status_code == 200
+        aldric_ui = r_hp.json()["ui_state"]["party_details"][0]
+        assert aldric_ui["hit_points"] == 22
+        assert aldric_ui["max_hit_points"] == 28
+
+        # Switch to Mira and spend a spell slot
+        client.post(f"/session/{sid}/command", json={"command": "party", "party": "2"})
+        r_slot = client.post(
+            f"/session/{sid}/command", json={"command": "slot", "slot": "1st use"}
+        )
+        assert r_slot.status_code == 200
+        mira_ui = r_slot.json()["ui_state"]["party_details"][1]
+        assert mira_ui["spell_slots"]["1st"] == 3
+
+        # Graph search, reset, fullreset endpoints
+        r_graph_missing = client.post(f"/session/{sid}/command", json={"command": "graph"})
+        assert r_graph_missing.status_code == 400
+        r_graph = client.post(
+            f"/session/{sid}/command", json={"command": "graph", "entity": "Mira"}
+        )
+        assert r_graph.status_code == 200
+        assert r_graph.json()["data"][0]["fact"] == "Mira studied at the Spire."
+
+        r_reset = client.post(f"/session/{sid}/command", json={"command": "reset"})
+        assert r_reset.status_code == 200
+        session.memory.reset_session.assert_called_once()
+
+        r_full = client.post(f"/session/{sid}/command", json={"command": "fullreset"})
+        assert r_full.status_code == 200
+        assert "ui_state" in r_full.json()
+    finally:
+        _sessions.pop(sid, None)
+
+
+def test_websocket_speaker_prefix_and_manual_roll_context(tmp_path):
+    from src.interface.web import _sessions, app
+
+    session, sid = _make_party_web_session(
+        tmp_path,
+        chunks_by_call=[["Mira unleashes flames!"]],
+        session_id="ws-speaker-sid",
+    )
+    _sessions[sid] = session
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/session/{sid}/chat") as ws:
+                assert ws.receive_json()["type"] == "reconnected"
+                init_state = ws.receive_json()
+                assert init_state["type"] == "state"
+                assert len(init_state["party_details"]) == 2
+
+                ws.send_json(
+                    {
+                        "type": "message",
+                        "content": "Mira: I cast fireball!",
+                        "manual_rolls": [
+                            {"label": "damage", "die": 6, "total": 24, "rolls": [4, 4, 4, 4, 4, 4]}
+                        ],
+                    }
+                )
+                switched = ws.receive_json()
+                assert switched["type"] == "state"
+                assert switched["active_character"] == "Mira"
+
+                tokens = []
+                while True:
+                    evt = ws.receive_json()
+                    if evt["type"] == "token":
+                        tokens.append(evt["content"])
+                    elif evt["type"] == "done":
+                        break
+                assert "".join(tokens) == "Mira unleashes flames!"
+
+                sent_user_msg = session.dm._llm.stream.call_args[0][0][-1]["content"]
+                assert sent_user_msg.startswith("[Mira] ")
+                assert "I cast fireball!" in sent_user_msg
+                assert "24" in sent_user_msg
+                assert session.dm.active_character.name == "Mira"
+    finally:
+        _sessions.pop(sid, None)
+
+
+def test_ticket_13_frontend_controls_textarea_and_party_sheet_escaping():
+    import json
+    from pathlib import Path
+
+    html = (
+        Path(__file__).resolve().parent.parent / "src" / "interface" / "static" / "index.html"
+    ).read_text(encoding="utf-8")
+    assert '<textarea id="player-input"' in html
+    for needle in (
+        'id="party-sheet"',
+        'id="confirm-modal"',
+        'id="toggle-sidebar-btn"',
+        'data-cmd="graph"',
+        'data-cmd="reset"',
+        'data-cmd="fullreset"',
+        'data-cmd="retry"',
+        'data-cmd="undo"',
+        'id="roll-to-chat-toggle"',
+    ):
+        assert needle in html
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appPath = process.argv[1];
+const code = fs.readFileSync(appPath, 'utf8');
+
+const makeEl = (tag = 'div', id = '') => {
+  const classes = new Set();
+  const listeners = {};
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    value: '',
+    innerHTML: '',
+    textContent: '',
+    disabled: false,
+    style: {},
+    dataset: {},
+    scrollHeight: 48,
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    dispatch(ev, evtObj) { if (listeners[ev]) listeners[ev](evtObj); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    appendChild() {},
+    setAttribute() {},
+    focus() {},
+  };
+};
+
+const els = {
+  'party-switcher': makeEl('div', 'party-switcher'),
+  'active-char-sheet': makeEl('div', 'active-char-sheet'),
+  'player-input': makeEl('textarea', 'player-input'),
+  'send-btn': makeEl('button', 'send-btn'),
+  'interrupt-btn': makeEl('button', 'interrupt-btn'),
+  'chat-log': makeEl('div', 'chat-log'),
+};
+const sent = [];
+const mod = { exports: {} };
+const sandbox = {
+  module: mod,
+  exports: mod.exports,
+  console,
+  WebSocket: { OPEN: 1 },
+  document: {
+    getElementById: id => els[id] || null,
+    createElement: tag => makeEl(tag),
+    querySelectorAll: () => [],
+  },
+};
+vm.runInNewContext(code, sandbox);
+
+mod.exports.renderPartySheet([
+  {
+    name: 'Aldric <script>',
+    race: 'Human',
+    character_class: 'Fighter',
+    level: 3,
+    hit_points: 20,
+    max_hit_points: 28,
+    temp_hp: 4,
+    armor_class: 16,
+    speed: 30,
+    proficiency_bonus: 2,
+    passive_perception: 11,
+    ability_scores: { strength: 16, dexterity: 12, constitution: 14, intelligence: 10, wisdom: 12, charisma: 10 },
+    spell_slots: { '1st': 2 },
+    max_spell_slots: { '1st': 3 },
+    conditions: ['Poisoned'],
+    gold: 15,
+    equipment: [{ item: 'Longsword' }],
+  },
+  {
+    name: 'Mira',
+    race: 'Elf',
+    character_class: 'Wizard',
+    level: 3,
+    hit_points: 18,
+    max_hit_points: 18,
+    temp_hp: 0,
+    armor_class: 12,
+    speed: 30,
+    proficiency_bonus: 2,
+    passive_perception: 12,
+    ability_scores: { strength: 8, dexterity: 14, constitution: 12, intelligence: 16, wisdom: 12, charisma: 10 },
+    spell_slots: { '1st': 4 },
+    max_spell_slots: { '1st': 4 },
+    conditions: [],
+    gold: 5,
+    equipment: [{ item: 'Spellbook' }],
+  },
+], 'Aldric <script>');
+
+// Test Enter vs Shift+Enter on textarea
+mod.exports.state.ws = { readyState: 1, send: d => sent.push(JSON.parse(d)) };
+els['player-input'].value = 'Line 1';
+let preventedShift = false;
+els['player-input'].dispatch('keydown', { key: 'Enter', shiftKey: true, preventDefault() { preventedShift = true; } });
+const afterShiftEnter = { sent: sent.length, prevented: preventedShift };
+
+let preventedPlain = false;
+els['player-input'].dispatch('keydown', { key: 'Enter', shiftKey: false, preventDefault() { preventedPlain = true; } });
+const afterPlainEnter = { sent: sent.length, prevented: preventedPlain };
+
+console.log(JSON.stringify({
+  switcherHtml: els['party-switcher'].innerHTML,
+  sheetHtml: els['active-char-sheet'].innerHTML,
+  afterShiftEnter,
+  afterPlainEnter,
+}));
+"""
+    out = json.loads(_run_node(script))
+    assert "&lt;script&gt;" in out["switcherHtml"]
+    assert "<script>" not in out["switcherHtml"]
+    assert "Mira" in out["switcherHtml"]
+    assert "Poisoned" in out["sheetHtml"]
+    assert "Longsword" in out["sheetHtml"]
+    assert "20/28" in out["sheetHtml"]
+    assert "2/3" in out["sheetHtml"]
+    assert out["afterShiftEnter"] == {"sent": 0, "prevented": False}
+    assert out["afterPlainEnter"] == {"sent": 1, "prevented": True}
+
+
+
 

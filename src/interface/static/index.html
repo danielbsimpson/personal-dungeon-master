@@ -60,34 +60,67 @@
         <span id="mode-badge" class="status-badge">EXPLORATION</span>
         <span id="active-character-badge" class="status-badge status-badge--char hidden"></span>
         <span id="memory-health-badge" class="status-badge status-badge--warn hidden" title="Memory or embedding server degraded">⚠ Memory degraded</span>
+        <button id="toggle-sidebar-btn" class="btn-ghost btn-xs" type="button" title="Toggle Character / Party sheet">📋 Sheet</button>
       </header>
       <div id="chat-log"></div>
 
       <div id="input-area">
         <div id="quick-btns">
-          <button class="quick-btn" data-cmd="status"   title="Character status">⚔ Status</button>
-          <button class="quick-btn" data-cmd="journal"  title="Knowledge graph">📜 Journal</button>
-          <button class="quick-btn" data-cmd="scene"    title="Current scene / advance">🗺 Scene</button>
-          <button class="quick-btn" data-cmd="combat"   title="Toggle combat mode">🛡 Combat</button>
-          <button class="quick-btn" data-cmd="roll"     title="Roll dice">🎲 Roll</button>
-          <button class="quick-btn" data-cmd="rules"    title="Rules lookup">📖 Rules</button>
-          <button class="quick-btn" data-cmd="retry"    title="Regenerate last DM reply">↻ Retry</button>
-          <button class="quick-btn" data-cmd="undo"     title="Undo last turn">↩ Undo</button>
+          <button class="quick-btn" data-cmd="status"    title="Character status">⚔ Status</button>
+          <button class="quick-btn" data-cmd="journal"   title="Knowledge graph">📜 Journal</button>
+          <button class="quick-btn" data-cmd="graph"     title="Search knowledge graph">🔍 Graph</button>
+          <button class="quick-btn" data-cmd="scene"     title="Current scene / advance">🗺 Scene</button>
+          <button class="quick-btn" data-cmd="combat"    title="Toggle combat mode">🛡 Combat</button>
+          <button class="quick-btn" data-cmd="roll"      title="Roll dice">🎲 Roll</button>
+          <button class="quick-btn" data-cmd="rules"     title="Rules lookup">📖 Rules</button>
+          <button class="quick-btn" data-cmd="retry"     title="Regenerate last DM reply">↻ Retry</button>
+          <button class="quick-btn" data-cmd="undo"      title="Undo last turn">↩ Undo</button>
+          <button class="quick-btn" data-cmd="reset"     title="Clear short-term session window">🧹 Reset</button>
+          <button class="quick-btn quick-btn--danger" data-cmd="fullreset" title="Full reset (wipes graph &amp; progress)">⚠ Full Reset</button>
         </div>
+        <div id="queued-rolls-bar" class="hidden" aria-label="Queued manual rolls"></div>
         <div id="input-row">
-          <input id="player-input" type="text" placeholder="What do you do?" autocomplete="off" />
+          <textarea id="player-input" rows="1" placeholder="What do you do? (Enter to send, Shift+Enter for newline)" aria-label="Player action"></textarea>
           <button id="send-btn">Send</button>
           <button id="interrupt-btn" class="hidden" title="Stop the DM">✕ Stop</button>
         </div>
       </div>
     </main>
 
-    <!-- Right sidebar — scene image -->
-    <aside id="image-panel">
-      <div id="scene-image-wrap">
+    <!-- Right sidebar — live Character/Party sheet & future scene image -->
+    <aside id="image-panel" aria-label="Character and Party Sheet">
+      <div id="scene-image-wrap" class="hidden">
         <img id="scene-image" src="" alt="Scene" />
         <p id="image-caption"></p>
       </div>
+      <section id="party-sheet">
+        <div class="sidebar-section-header">
+          <span>Party &amp; Character</span>
+        </div>
+        <div id="party-switcher"></div>
+        <div id="active-char-sheet">
+          <p class="sheet-empty">Start a session to view character state.</p>
+        </div>
+        <div id="sidebar-dice">
+          <div class="sidebar-subheading">Quick Dice</div>
+          <div class="dice-btn-grid">
+            <button type="button" class="die-btn" data-expr="d4">d4</button>
+            <button type="button" class="die-btn" data-expr="d6">d6</button>
+            <button type="button" class="die-btn" data-expr="d8">d8</button>
+            <button type="button" class="die-btn" data-expr="d10">d10</button>
+            <button type="button" class="die-btn" data-expr="d12">d12</button>
+            <button type="button" class="die-btn" data-expr="d20">d20</button>
+          </div>
+          <div class="dice-custom-row">
+            <input id="sidebar-dice-expr" type="text" placeholder="e.g. d20+3 adv" aria-label="Custom dice expression" />
+            <button id="sidebar-dice-roll-btn" type="button" class="btn-ghost btn-xs">Roll</button>
+          </div>
+          <label class="dice-attach-label">
+            <input id="roll-to-chat-toggle" type="checkbox" />
+            Include roll in next turn
+          </label>
+        </div>
+      </section>
       <div id="status-panel" class="hidden"></div>
     </aside>
 
@@ -116,6 +149,20 @@
       <div class="modal-actions">
         <button id="input-modal-cancel" class="btn-ghost">Cancel</button>
         <button id="input-modal-confirm" class="btn-primary">Go</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════
+       CONFIRM MODAL (Reset / Full Reset)
+  ═══════════════════════════════════════════════════════════════════ -->
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-box modal-box--sm">
+      <h2 id="confirm-modal-title">Confirm Action</h2>
+      <p id="confirm-modal-message" class="confirm-msg"></p>
+      <div class="modal-actions">
+        <button id="confirm-modal-cancel" class="btn-ghost" type="button">Cancel</button>
+        <button id="confirm-modal-ok" class="btn-danger" type="button">Confirm</button>
       </div>
     </div>
   </div>
