@@ -325,10 +325,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         resp: dict = {"command": cmd, "data": result}
-        ui_state = _session_ui_state(session.dm)
-        if ui_state is not None:
-            resp["ui_state"] = ui_state
-        return resp
+        return _with_ui_state(resp, session.dm)
 
     if cmd == "journal":
         entities = await session.memory.get_entities()
@@ -369,10 +366,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             await session.memory.full_reset()
         session.started = False
         resp_full: dict = {"command": "fullreset"}
-        ui_state = _session_ui_state(session.dm)
-        if ui_state is not None:
-            resp_full["ui_state"] = ui_state
-        return resp_full
+        return _with_ui_state(resp_full, session.dm)
 
     if cmd == "save":
         return {"command": "save"}
@@ -458,10 +452,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         resp_combat: dict = {"command": "combat", "data": result}
-        ui_state = _session_ui_state(session.dm)
-        if ui_state is not None:
-            resp_combat["ui_state"] = ui_state
-        return resp_combat
+        return _with_ui_state(resp_combat, session.dm)
 
     if cmd == "party":
         characters = session.campaign.characters
@@ -487,10 +478,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
                 "party": [c.name for c in characters],
             },
         }
-        ui_state = _session_ui_state(session.dm)
-        if ui_state is not None:
-            resp_party["ui_state"] = ui_state
-        return resp_party
+        return _with_ui_state(resp_party, session.dm)
 
     raise HTTPException(status_code=400, detail=f"Unknown command: {cmd}")
 
@@ -508,8 +496,11 @@ async def ws_chat(websocket: WebSocket, session_id: str) -> None:
     On first connect, sends the opening narration as
     ``{"type": "opening", "content": "..."}``.
 
-    Subsequently handles ``{"type": "message"}`` turns and
-    ``{"type": "interrupt"}`` signals.
+    Client messages: ``message`` (with optional ``speaker`` and
+    ``manual_rolls``), ``roll_response``, ``retry``, and ``interrupt``.
+    Server events include ``opening``, ``token``, ``roll_request``, ``roll``,
+    ``retry_started``, ``retry_result``, ``interrupted``, ``state``,
+    ``memory_status``, ``error``, and ``done``.
     """
     await websocket.accept()
 
@@ -709,6 +700,7 @@ async def _stream_response(
     """
     emitted_interrupted = False
     disconnected = False
+    rolls_emitted = False
 
     try:
         cancel_event = threading.Event()
@@ -764,6 +756,7 @@ async def _stream_response(
 
             for result in roll_results:
                 await websocket.send_json({"type": "roll", "result": _roll_to_dict(result)})
+            rolls_emitted = True
 
             cancel_event2 = threading.Event()
             disconnected = await _stream_with_interrupt(
@@ -786,15 +779,13 @@ async def _stream_response(
             await websocket.send_json({"type": "error", "message": "Stream error occurred"})
     finally:
         if not disconnected:
-            if not emitted_interrupted:
+            if not emitted_interrupted and not rolls_emitted:
                 last_roll_results = getattr(session.dm, "last_roll_results", None)
-                # Phase-2 rolls were already emitted immediately before streaming outcomes.
-                if not pending_rolls_emitted_check(locals()):
-                    if isinstance(last_roll_results, list):
-                        for result in last_roll_results:
-                            await websocket.send_json(
-                                {"type": "roll", "result": _roll_to_dict(result)}
-                            )
+                if isinstance(last_roll_results, list):
+                    for result in last_roll_results:
+                        await websocket.send_json(
+                            {"type": "roll", "result": _roll_to_dict(result)}
+                        )
             last_degraded = await _send_memory_health(
                 websocket, session.memory, last_degraded
             )
@@ -803,9 +794,12 @@ async def _stream_response(
     return last_degraded
 
 
-def pending_rolls_emitted_check(frame_locals: dict) -> bool:
-    """Return True if roll cards were already sent during two-phase resolution."""
-    return bool(frame_locals.get("roll_results"))
+def _with_ui_state(resp: dict, dm) -> dict:
+    """Attach current ``ui_state`` to a command response when available."""
+    ui_state = _session_ui_state(dm)
+    if ui_state is not None:
+        resp["ui_state"] = ui_state
+    return resp
 
 
 def _format_manual_rolls_context(manual_rolls) -> str:

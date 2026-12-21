@@ -186,27 +186,50 @@ if (startBtn) startBtn.addEventListener('click', async () => {
 ═══════════════════════════════════════════════════════════════ */
 function connectWs() {
   const wsUrl = `ws://${location.host}/session/${state.sessionId}/chat`;
-  state.ws = new WebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  state.ws = ws;
 
-  state.ws.addEventListener('message', evt => {
+  ws.addEventListener('message', evt => {
+    if (state.ws !== ws) return;
     const msg = JSON.parse(evt.data);
     handleServerMsg(msg);
   });
 
-  state.ws.addEventListener('close', () => {
+  ws.addEventListener('close', () => {
+    if (state.ws !== ws) return;
     if (state.streaming || state.pending || state.awaitingRoll) finishStreaming();
     addSystemMsg('Connection closed.');
   });
 
-  state.ws.addEventListener('error', () => {
+  ws.addEventListener('error', () => {
+    if (state.ws !== ws) return;
     addSystemMsg('WebSocket error — please reload.');
   });
 }
 
+function isWsOpen() {
+  return Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
+}
+
 function sendWs(payload) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+  if (isWsOpen()) {
     state.ws.send(JSON.stringify(payload));
+    return true;
   }
+  return false;
+}
+
+function _clearTurnDmEls(turn) {
+  if (!turn || !Array.isArray(turn.dmEls)) return;
+  turn.dmEls.forEach(el => {
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  });
+  turn.dmEls = [];
+}
+
+function _resetPlayerInput() {
+  if (playerInput) playerInput.value = '';
+  autoResizeInput();
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -233,15 +256,10 @@ function handleServerMsg(msg) {
       appendRollCard(msg.result);
       break;
 
-    case 'retry_started': {
-      const last = state.turnHistory[state.turnHistory.length - 1];
-      if (last && Array.isArray(last.dmEls)) {
-        last.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
-        last.dmEls = [];
-      }
+    case 'retry_started':
+      _clearTurnDmEls(state.turnHistory[state.turnHistory.length - 1]);
       showThinkingIndicator('Regenerating DM reply…');
       break;
-    }
 
     case 'retry_result':
       if (!msg.retried && msg.message) {
@@ -691,6 +709,8 @@ function handleRollRequest(rolls) {
   card.appendChild(actions);
 
   chatLog.appendChild(card);
+  const lastTurn = state.turnHistory[state.turnHistory.length - 1];
+  if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(card);
   scrollToBottom();
   if (inputs[0]) inputs[0].focus();
 }
@@ -707,6 +727,7 @@ function appendDmMessage(text, opening = false, label = 'Dungeon Master') {
   wrap.appendChild(bubble);
   chatLog.appendChild(wrap);
   scrollToBottom();
+  return wrap;
 }
 
 function appendPlayerMessage(text) {
@@ -820,48 +841,41 @@ function sendMessage() {
   const text = playerInput.value.trim();
   if (!text || state.streaming || state.pending || state.awaitingRoll) return;
   if (/^\/undo$/i.test(text)) {
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     runCommand({ command: 'undo' });
     return;
   }
   if (/^\/retry$/i.test(text)) {
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     triggerRetry();
     return;
   }
   if (/^\/graph\s+(.+)$/i.test(text)) {
     const entity = text.slice(6).trim();
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     runCommand({ command: 'graph', entity });
     return;
   }
   if (/^\/party(?:\s+.*)?$/i.test(text)) {
     const arg = text.slice(6).trim();
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     runCommand({ command: 'party', party: arg || null });
     return;
   }
   if (/^\/reset$/i.test(text)) {
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     confirmReset();
     return;
   }
   if (/^\/fullreset$/i.test(text)) {
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     confirmFullReset();
     return;
   }
   if (/^\/combat(?:\s+.*)?$/i.test(text)) {
     const arg = text.slice(7).trim();
     runCommand({ command: 'combat', combat: arg || 'toggle' });
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
     return;
   }
   const stateCmdMatch = text.match(/^\/(hp|slot|condition|rest|loot)(?:\s+(.*))?$/i);
@@ -869,8 +883,11 @@ function sendMessage() {
     const cmd = stateCmdMatch[1].toLowerCase();
     const arg = (stateCmdMatch[2] || '').trim();
     runCommand({ command: cmd, [cmd]: arg });
-    playerInput.value = '';
-    autoResizeInput();
+    _resetPlayerInput();
+    return;
+  }
+  if (!isWsOpen()) {
+    addSystemMsg('Not connected to session — please wait or reload.');
     return;
   }
   appendPlayerMessage(text);
@@ -886,8 +903,7 @@ function sendMessage() {
     renderQueuedRolls();
   }
   sendWs(payload);
-  playerInput.value = '';
-  autoResizeInput();
+  _resetPlayerInput();
 }
 
 if (sendBtn) sendBtn.addEventListener('click', sendMessage);
@@ -925,6 +941,10 @@ if (sidebarDiceBtn && sidebarDiceExpr) {
 
 function triggerRetry() {
   if (state.streaming || state.pending || state.awaitingRoll) return;
+  if (!isWsOpen()) {
+    addSystemMsg('Not connected to session — please wait or reload.');
+    return;
+  }
   state.pending = true;
   setInputEnabled(false);
   if (interruptBtn) interruptBtn.classList.remove('hidden');
@@ -1028,21 +1048,17 @@ function renderCommandResult(data) {
       const removed = state.turnHistory.pop();
       if (removed) {
         if (removed.playerEl && removed.playerEl.parentNode) removed.playerEl.parentNode.removeChild(removed.playerEl);
-        if (Array.isArray(removed.dmEls)) {
-          removed.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
-        }
+        _clearTurnDmEls(removed);
       }
     }
     addSystemMsg((data.data && data.data.message) || 'Undo complete.');
   } else if (data.command === 'retry') {
     if (data.data && data.data.retried) {
       const last = state.turnHistory[state.turnHistory.length - 1];
-      if (last && Array.isArray(last.dmEls)) {
-        last.dmEls.forEach(el => { if (el && el.parentNode) el.parentNode.removeChild(el); });
-        last.dmEls = [];
-      }
+      _clearTurnDmEls(last);
       if (Array.isArray(data.data.rolls)) data.data.rolls.forEach(appendRollCard);
-      appendDmMessage(data.data.response);
+      const wrap = appendDmMessage(data.data.response);
+      if (last && Array.isArray(last.dmEls) && wrap) last.dmEls.push(wrap);
     } else {
       addSystemMsg((data.data && data.data.message) || 'Nothing to retry.');
     }
