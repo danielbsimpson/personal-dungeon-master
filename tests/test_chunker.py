@@ -138,7 +138,7 @@ class TestContextualHeaders:
 
     def test_raw_text_unchanged_in_with_header(self):
         chunk = self._make_chunk()
-        result = with_header(chunk, campaign_name="test-campaign")
+        result = with_header(chunk)
         assert chunk.text in result
 
 

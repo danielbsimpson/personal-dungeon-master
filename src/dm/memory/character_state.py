@@ -492,25 +492,3 @@ class CharacterStateStore:
             )
 
         raise ValueError(f"Item '{target}' not found in {char.name}'s inventory.")
-
-    def add_note(self, char: Character, note: str) -> dict[str, Any]:
-        """Append a short note to *char*'s live state."""
-        text = note.strip()
-        if not text:
-            raise ValueError("Note cannot be empty.")
-        state = self.ensure(char)
-        state.notes.append(text)
-        self.save()
-        return self._result(char, f"Added note for {char.name}: {text}")
-
-    def remove_note(self, char: Character, note: str) -> dict[str, Any]:
-        """Remove a matching note from *char*'s live state."""
-        text = note.strip()
-        if not text:
-            raise ValueError("Note cannot be empty.")
-        state = self.ensure(char)
-        removed = _pop_case_insensitive(state.notes, text)
-        if removed is None:
-            raise ValueError(f"Note '{text}' not found for {char.name}.")
-        self.save()
-        return self._result(char, f"Removed note from {char.name}: {removed}")

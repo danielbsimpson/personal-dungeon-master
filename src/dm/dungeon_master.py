@@ -27,7 +27,7 @@ from typing import Optional
 from src.campaign.parser import Character, ParsedCampaign
 from src.config import Settings
 from src.config import settings as _default_settings
-from src.dice.roller import parse_roll_tags, placeholder_rolls, roll, substitute_rolls
+from src.dice.roller import parse_roll_tags, placeholder_rolls, roll
 from src.dm.context_builder import (
     build_system_prompt,
     detect_dm_state_transition,
@@ -901,8 +901,8 @@ class DungeonMaster:
         """
         Switch to a new personality.
 
-        Takes effect from the next :meth:`respond` or :meth:`respond_stream`
-        call — the current turn is not affected.
+        Takes effect from the next turn (``respond``, ``first_pass``, or
+        ``stream_first_pass``) — the current turn is not affected.
         """
         log.info("Personality changed: '%s' → '%s'", self._personality.name, personality.name)
         self._personality = personality
@@ -1294,158 +1294,3 @@ class DungeonMaster:
                     speaker=resolved_speaker,
                     roll_results=roll_results,
                 )
-
-    @staticmethod
-    def _split_safe_text(
-        buf: str,
-        roll_results: list,
-    ) -> tuple[str, str]:
-        """
-        Split *buf* into ``(safe_to_yield, remaining_buffer)``.
-
-        Yields text that contains no open, unresolved ``[ROLL: ...]`` tags.
-        Keeps partial tags in *remaining_buffer* until the closing ``]``
-        arrives in a future chunk.  When a complete tag is detected it is
-        resolved immediately; the roll result is appended to *roll_results*.
-        """
-        safe_parts: list[str] = []
-
-        while True:
-            open_idx = buf.find("[ROLL:")
-            if open_idx == -1:
-                # No roll tag anywhere — everything is safe.
-                safe_parts.append(buf)
-                buf = ""
-                break
-
-            close_idx = buf.find("]", open_idx)
-            if close_idx == -1:
-                # Incomplete tag — yield text before it; keep tag fragment.
-                safe_parts.append(buf[:open_idx])
-                buf = buf[open_idx:]
-                break
-
-            # Complete tag — resolve it.
-            before = buf[:open_idx]
-            tag = buf[open_idx : close_idx + 1]
-            buf = buf[close_idx + 1 :]
-
-            tags = parse_roll_tags(tag)
-            if tags:
-                results = [roll(req) for req in tags]
-                roll_results.extend(results)
-                resolved = substitute_rolls(tag, results)
-                safe_parts.append(before + resolved)
-            else:
-                safe_parts.append(before + tag)
-
-        return "".join(safe_parts), buf
-
-    async def respond_stream(
-        self,
-        player_input: str,
-        cancel_event: threading.Event | None = None,
-        speaker: str | None = None,
-    ):  # -> AsyncGenerator[str, None]
-        """
-        Async generator that streams the DM's response token by token.
-
-        Follows the same pipeline as :meth:`respond` but yields incremental
-        text chunks as they arrive from the LLM.  ``[ROLL: ...]`` tags are
-        buffered across chunk boundaries and resolved before being yielded,
-        so callers always receive clean, resolved text.
-
-        If *cancel_event* is set (by an interrupt thread) the stream is
-        cut short; the partial response is still recorded in memory so
-        the knowledge graph always reflects what the player saw.
-
-        Parameters
-        ----------
-        player_input:
-            The player's raw input text for this turn.
-        cancel_event:
-            Optional :class:`threading.Event`.  When set, the stream yields
-            a ``[interrupted]`` marker and stops early.
-
-        Yields
-        ------
-        str
-            Incremental text chunks of the DM's narration.
-        """
-        await self._flush_memory()
-        self._state = detect_narrative_state(player_input, current_state=self._state)
-
-        system_prompt = await build_system_prompt(
-            campaign=self._campaign,
-            rules=self._rules,
-            memory=self._memory,
-            state=self._state,
-            current_text=player_input,
-            token_budget=self._system_prompt_budget(),
-            personality=self._personality,
-            llm_fn=self._make_llm_fn(),
-            character_states=self.party_live_states(),
-        )
-
-        session_msgs = self._trim_session_to_budget(
-            self._memory.session_messages(), system_prompt, player_input
-        )
-        messages = (
-            [{"role": "system", "content": system_prompt}]
-            + session_msgs
-            + [{"role": "user", "content": self._attribute(player_input, speaker)}]
-        )
-
-        roll_results: list = []
-        response_parts: list[str] = []
-        pending = ""
-        interrupted = False
-        completed_loop = False
-
-        try:
-            async for chunk in self._iter_llm_stream(
-                messages, cancel_event=cancel_event
-            ):
-                if cancel_event is not None and cancel_event.is_set():
-                    interrupted = True
-                    break
-
-                pending += chunk
-                safe, pending = self._split_safe_text(pending, roll_results)
-                if safe:
-                    response_parts.append(safe)
-                    yield safe
-
-            if cancel_event is not None and cancel_event.is_set():
-                interrupted = True
-
-            completed_loop = True
-
-            # Flush remaining buffered text only when not interrupted so
-            # memory strictly matches what was emitted to the player.
-            if pending and not interrupted:
-                tags = parse_roll_tags(pending)
-                if tags:
-                    results = [roll(req) for req in tags]
-                    roll_results.extend(results)
-                    resolved = substitute_rolls(pending, results)
-                    response_parts.append(resolved)
-                    yield resolved
-                else:
-                    response_parts.append(pending)
-                    yield pending
-
-            if interrupted:
-                yield "\n\n*[interrupted]*"
-        finally:
-            if not completed_loop:
-                interrupted = True
-            full_response = "".join(response_parts)
-            self._last_stream_interrupted = interrupted
-            self._last_roll_results = roll_results
-            self._turn += 1
-            await self._memory.record_turn(player_input, full_response, self._turn, speaker)
-            if full_response.strip():
-                self._maybe_advance_progress(full_response)
-                self._state = detect_dm_state_transition(full_response, self._state)
-            self._maybe_schedule_raptor_rebuild()

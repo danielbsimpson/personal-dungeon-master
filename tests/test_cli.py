@@ -292,7 +292,6 @@ class TestPersonalityFlag:
                 main._run_session(
                     campaign_name="example-campaign",
                     edition=None,
-                    provider=None,
                     model=None,
                     reset=False,
                     voice=False,
@@ -302,6 +301,14 @@ class TestPersonalityFlag:
 
         mock_console.input.assert_not_called()
         assert captured["personality"] == get_personality("The Bard")
+
+    def test_provider_cli_option_removed(self):
+        import inspect
+
+        from src import main
+
+        assert "provider" not in inspect.signature(main.run).parameters
+        assert "provider" not in inspect.signature(main._run_session).parameters
 
 
 class TestStreamingTwoPhaseCLI:

@@ -274,6 +274,10 @@ class TestCharacterStateStore:
             with pytest.raises(ValueError):
                 store.apply_loot(char, bad)
 
+    def test_unwired_note_mutation_methods_removed(self) -> None:
+        assert not hasattr(CharacterStateStore, "add_note")
+        assert not hasattr(CharacterStateStore, "remove_note")
+
     def test_persists_across_reload_and_full_reset_does_not_mutate_character_md(
         self, tmp_path: Path
     ) -> None:
@@ -287,7 +291,6 @@ class TestCharacterStateStore:
         mem1.character_state.apply_slot(parsed.character, "1st use")
         mem1.character_state.apply_condition(parsed.character, "add Frightened")
         mem1.character_state.apply_loot(parsed.character, "add Silver Key")
-        mem1.character_state.add_note(parsed.character, "Owes Bram a favor")
 
         # Reload in a fresh store pointing at the same folder
         state_file = tmp_path / "test-camp" / "character_state.json"
@@ -300,7 +303,6 @@ class TestCharacterStateStore:
         assert loaded.spell_slots["1st"] == 2
         assert loaded.conditions == ["Frightened"]
         assert loaded.inventory_added == ["Silver Key"]
-        assert loaded.notes == ["Owes Bram a favor"]
 
         # Raw JSON structure check
         raw = json.loads(state_file.read_text(encoding="utf-8"))

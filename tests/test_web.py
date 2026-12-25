@@ -24,7 +24,6 @@ def _make_mock_session(session_id: str = "test-session-id") -> tuple:
     mock_dm = MagicMock()
     mock_dm.last_roll_results = []
     mock_dm.start_campaign = AsyncMock(return_value="You find yourself in a tavern.")
-    mock_dm.respond_stream = MagicMock()
     mock_dm.personality.name = "The Sage"
     mock_dm.campaign.character = _mock_character()
     mock_dm.rules = MagicMock()

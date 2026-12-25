@@ -6,7 +6,8 @@ audio) so the player can *speak* to the Dungeon Master and *hear* the replies.
 
 Seamless streaming design
 -------------------------
-The DM streams its response token by token (``DungeonMaster.respond_stream``).
+The DM streams its response token by token (``DungeonMaster.stream_first_pass``
+and ``DungeonMaster.stream_with_rolls``).
 Tokens are accumulated into a :class:`SentenceAccumulator`; the moment a full
 sentence is complete it is dispatched to a two-stage audio pipeline:
 

@@ -59,10 +59,10 @@ class _FakeGraph:
     async def setup(self) -> None:  # noqa: D401
         return None
 
-    async def add_episode(self, *, name, content, source_description, turn, group_id) -> None:
+    async def add_episode(self, *, name, content, source_description) -> None:
         self.episodes.append(content)
 
-    async def search(self, query, group_id, num_results: int = 10) -> str:
+    async def search(self, query, num_results: int = 10) -> str:
         return ""
 
     async def close(self) -> None:

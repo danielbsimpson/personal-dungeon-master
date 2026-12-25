@@ -112,7 +112,7 @@ class CampaignIndex:
             summary.embedding = emb
 
         # 4. Embed fine-grained chunks with contextual headers (Phase B)
-        chunk_texts = [with_header(c, campaign_name) for c in chunks]
+        chunk_texts = [with_header(c) for c in chunks]
         # Embed in batches to avoid memory issues with very long campaigns
         chunk_embeddings = await embed_fn(chunk_texts)
 

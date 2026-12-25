@@ -614,5 +614,5 @@ class TestMemoryManagerGetContextPhaseHI:
 
         assert result == "## Remembered Context\n- Torben found a key"
         mock_graph.search.assert_called_once_with(
-            "What did Torben find?", "test_campaign", num_results=10
+            "What did Torben find?", num_results=10
         )

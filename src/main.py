@@ -106,7 +106,6 @@ def setup_logging() -> None:
 async def _run_session(
     campaign_name: Optional[str],
     edition: Optional[str],
-    provider: Optional[str],
     model: Optional[str],
     reset: bool,
     voice: bool = False,
@@ -129,9 +128,6 @@ async def _run_session(
         settings.game_edition = edition
         settings.rules_edition_dir = (settings.rules_dir / edition).resolve()
         log.info("Edition overridden via CLI: %s", edition)
-    if provider:
-        settings.llm_provider = provider
-        log.info("Provider overridden via CLI: %s", provider)
     if model:
         settings.dm_model = model
         log.info("Model overridden via CLI: %s", model)
@@ -399,12 +395,6 @@ def run(
         help="Override GAME_EDITION (e.g. '5e').",
         metavar="EDITION",
     ),
-    provider: Optional[str] = typer.Option(
-        None,
-        "--provider",
-        help="Override LLM_PROVIDER (e.g. 'llamacpp').",
-        metavar="PROVIDER",
-    ),
     model: Optional[str] = typer.Option(
         None,
         "--model",
@@ -457,7 +447,7 @@ def run(
 
     try:
         asyncio.run(
-            _run_session(campaign, edition, provider, model, reset, voice, personality)
+            _run_session(campaign, edition, model, reset, voice, personality)
         )
     except KeyboardInterrupt:
         pass

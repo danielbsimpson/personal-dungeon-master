@@ -27,7 +27,7 @@ build_system_prompt(campaign, rules, memory, state, current_text, token_budget,
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import Awaitable, Callable
 
 from src.campaign.compressor import compress
 from src.campaign.parser import AbilityScores, Character, Creature, ParsedCampaign
@@ -44,9 +44,6 @@ from src.dm.retrieval_config import RetrievalConfig, get_retrieval_config
 from src.dm.spoiler_guard import revealed_npc_notes, revealed_text
 from src.rules.loader import RulesReference
 from src.rules.reference import NarrativeState, get_relevant_rules
-
-if TYPE_CHECKING:
-    pass
 
 log = logging.getLogger(__name__)
 

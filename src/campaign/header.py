@@ -16,7 +16,7 @@ from src.campaign.chunker import CampaignChunk
 HEADER_TEMPLATE = "[{act} | {scene}]\n"
 
 
-def with_header(chunk: CampaignChunk, campaign_name: str = "") -> str:
+def with_header(chunk: CampaignChunk) -> str:
     """
     Return the chunk text prefixed with a context header.
 
@@ -25,7 +25,6 @@ def with_header(chunk: CampaignChunk, campaign_name: str = "") -> str:
 
     Args:
         chunk: A CampaignChunk produced by semantic_chunk.
-        campaign_name: Optional campaign name for future multi-campaign use.
 
     Returns:
         Header string concatenated with the raw chunk text.

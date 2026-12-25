@@ -115,8 +115,6 @@ class GraphitiStore:
         name: str,
         content: str,
         source_description: str,
-        turn: int,
-        group_id: str,  # accepted for API consistency; isolation is at DB-file level
     ) -> None:
         """
         Ingest a DM response as a Graphiti episode.
@@ -133,12 +131,6 @@ class GraphitiStore:
             The DM narration text to be ingested.
         source_description:
             Brief description of the source, e.g. ``"DM narration"``.
-        turn:
-            Turn number; used only for the episode name.
-        group_id:
-            Campaign identifier.  Stored for documentation purposes; Graphiti
-            is called with ``group_id=None`` so that the Kuzu default is used
-            and the ``driver.clone()`` path (optimised for Neo4j) is avoided.
         """
         await self._graphiti.add_episode(
             name=name,
@@ -156,7 +148,6 @@ class GraphitiStore:
     async def search(
         self,
         query: str,
-        group_id: str,  # accepted for API consistency
         num_results: int = 10,
     ) -> str:
         """
@@ -166,9 +157,6 @@ class GraphitiStore:
         ----------
         query:
             The current player/DM context to search against.
-        group_id:
-            Campaign identifier (accepted for API consistency; not passed to
-            Graphiti — the entire DB is scoped to this campaign already).
         num_results:
             Maximum number of fact edges to retrieve.
 

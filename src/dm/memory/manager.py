@@ -402,8 +402,6 @@ class MemoryManager:
                 name=f"turn_{turn}",
                 content=dm_response,
                 source_description=source_description,
-                turn=turn,
-                group_id=campaign_name,
             )
             self._clear_health_issue("graph_ingest")
         except Exception as exc:  # noqa: BLE001
@@ -479,7 +477,7 @@ class MemoryManager:
                 log.warning("RAPTOR context failed (%s); skipping.", exc)
 
         try:
-            graph_context = await self._graph.search(query, group_id, num_results=num_results)
+            graph_context = await self._graph.search(query, num_results=num_results)
             self._clear_health_issue("graph_search")
         except Exception as exc:  # noqa: BLE001
             log.warning("Graph memory search failed (%s); skipping.", exc)
