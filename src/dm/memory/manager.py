@@ -753,14 +753,16 @@ class MemoryManager:
     async def full_reset(self) -> None:
         """Wipe both the session window and the Kuzu knowledge graph.
 
-        Drops and recreates the Kuzu database directory, then reinitialises
+        Drops and recreates the Kuzu database (supporting both Kuzu 0.11+
+        single-file databases with companion ``.wal``/``.shadow``/``.lock``
+        sidecar files and legacy directory-backed storage), then reinitialises
         the graph.  Use this for the ``/fullreset`` CLI command.
 
         .. note::
             On Windows, the Kuzu file connection is released by the garbage
             collector (``KuzuDriver.close()`` is a no-op).  ``gc.collect()``
             is called before deletion, but file locks may occasionally persist
-            on heavily loaded systems.  If ``shutil.rmtree`` raises a
+            on heavily loaded systems.  If deletion raises a
             ``PermissionError``, retry after a short delay or restart the
             process.
         """
@@ -781,9 +783,16 @@ class MemoryManager:
             self._graph = None
 
         db_path = self._memory_dir / self._campaign_name / "graphiti.kuzu"
+        gc.collect()  # encourage GC to release Kuzu file handles
         if db_path.exists():
-            gc.collect()  # encourage GC to release Kuzu file handles
-            shutil.rmtree(db_path)
+            if db_path.is_dir():
+                shutil.rmtree(db_path)
+            else:
+                db_path.unlink()
+        for suffix in (".wal", ".shadow", ".lock"):
+            sidecar = db_path.with_name(f"{db_path.name}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
 
         # Clear RAPTOR, MemoRAG, progress metadata, and campaign chunk/index caches
         self.raptor_tree = None

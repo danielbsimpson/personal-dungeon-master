@@ -243,6 +243,54 @@ class TestMemoryManagerResetSession:
         assert not chunks_cache.exists()
         assert not index_cache.exists()
 
+    async def test_full_reset_deletes_single_file_kuzu_and_wal(
+        self, tmp_path: Path
+    ) -> None:
+        """full_reset deletes Kuzu 0.11+ single-file DB and companion sidecars."""
+        manager, mock_graph = _make_manager(tmp_path)
+        mock_graph.close = AsyncMock()
+        mock_graph.setup = AsyncMock()
+        campaign_dir = tmp_path / "test_campaign"
+        db_file = campaign_dir / "graphiti.kuzu"
+        wal_file = campaign_dir / "graphiti.kuzu.wal"
+        db_file.write_bytes(b"kuzu-db")
+        wal_file.write_bytes(b"kuzu-wal")
+
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph),
+        ):
+            await manager.full_reset()
+
+        assert not db_file.exists()
+        assert not wal_file.exists()
+
+    async def test_full_reset_deletes_legacy_directory_kuzu(
+        self, tmp_path: Path
+    ) -> None:
+        """full_reset continues to delete legacy directory-backed graph storage."""
+        manager, mock_graph = _make_manager(tmp_path)
+        mock_graph.close = AsyncMock()
+        mock_graph.setup = AsyncMock()
+        campaign_dir = tmp_path / "test_campaign"
+        db_dir = campaign_dir / "graphiti.kuzu"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        (db_dir / "data.bin").write_bytes(b"legacy-db")
+
+        with (
+            patch(
+                "src.dm.memory.manager.build_graphiti_clients",
+                return_value=(MagicMock(), MagicMock()),
+            ),
+            patch("src.dm.memory.manager.GraphitiStore", return_value=mock_graph),
+        ):
+            await manager.full_reset()
+
+        assert not db_dir.exists()
+
     async def test_advance_progress_preserves_session_and_turn_metadata(
         self, tmp_path: Path
     ) -> None:
