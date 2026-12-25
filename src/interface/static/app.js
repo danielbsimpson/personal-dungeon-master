@@ -5,7 +5,7 @@
  *  - Setup screen: campaign + personality selection → POST /session/start
  *  - WebSocket chat loop: token streaming, dice panels, interrupts
  *  - REST commands: /status, /journal, /graph, /roll, /rules
- *  - Three.js avatar: procedural blocky figure per DM personality
+ *  - Local 2D canvas DM crest avatar per personality (zero external assets)
  *  - Scene image fade-in (Phase 13 hook — wired once backend sends it)
  */
 
@@ -1382,9 +1382,9 @@ function renderMarkdown(text) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   THREE.JS DM AVATAR
-   A small procedural blocky figure whose colour scheme reflects
-   the active DM personality.  Slow idle bounce via GSAP.
+   LOCAL 2D CANVAS DM AVATAR
+   Animated dark-fantasy crest whose colour scheme reflects the
+   active DM personality — zero external libraries or network calls.
 ═══════════════════════════════════════════════════════════════ */
 
 // Personality → [headHue, bodyHue] in HSL degrees
@@ -1397,164 +1397,97 @@ const PERSONALITY_COLORS = {
   'The Mentor':      [150, 160],   // teal head, green body
 };
 
-function hsl(h, s, l) {
-  return new THREE.Color(`hsl(${h}, ${s}%, ${l}%)`);
+function _drawCrest(ctx, w, h, hh, bh, initials, pulse) {
+  ctx.clearRect(0, 0, w, h);
+  const cx = w / 2;
+  const cy = h / 2;
+
+  const grad = ctx.createRadialGradient(cx, cy - 10, 10, cx, cy, w * 0.65);
+  grad.addColorStop(0, `hsl(${hh}, 50%, ${Math.round(32 + pulse * 6)}%)`);
+  grad.addColorStop(1, `hsl(${bh}, 45%, 10%)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle breathing outer ring
+  ctx.beginPath();
+  ctx.arc(cx, cy, 56 + pulse * 4, 0, Math.PI * 2);
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = `hsla(${hh}, 70%, 62%, ${(0.25 + pulse * 0.25).toFixed(2)})`;
+  ctx.stroke();
+
+  // Inner medallion
+  ctx.beginPath();
+  ctx.arc(cx, cy, 46, 0, Math.PI * 2);
+  ctx.fillStyle = `hsl(${bh}, 45%, 16%)`;
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = `hsl(${hh}, 65%, 55%)`;
+  ctx.stroke();
+
+  ctx.fillStyle = `hsl(${hh}, 80%, 80%)`;
+  ctx.font = '600 32px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(initials, cx, cy);
 }
 
 class DmAvatar {
   constructor(canvas, personalityData) {
     this._canvas = canvas;
-    this._params = { y: 0, ry: 0, armRot: 0 };
-    this._arms = [];
-    this._gsapTween = null;
+    this._ctx = canvas && typeof canvas.getContext === 'function'
+      ? canvas.getContext('2d')
+      : null;
+    this._fallbackEl = $('avatar-fallback');
+    this._rafId = null;
+    this._destroyed = false;
+    this._startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._hh = 45;
+    this._bh = 200;
+    this._initials = 'DM';
 
-    this._initScene();
-    this._buildFigure(personalityData);
+    this.switchPersonality(personalityData);
     this._startAnimation();
   }
 
-  _initScene() {
-    const w = this._canvas.offsetWidth  || 180;
+  _renderFrame(pulse) {
+    if (!this._ctx || !this._canvas) return;
+    if (this._canvas.classList) this._canvas.classList.remove('hidden');
+    if (this._fallbackEl && this._fallbackEl.classList) this._fallbackEl.classList.add('hidden');
+    const w = this._canvas.offsetWidth || 180;
     const h = this._canvas.offsetHeight || 200;
-
-    this._scene = new THREE.Scene();
-    this._scene.background = new THREE.Color('#0d0d14');
-
-    this._camera = new THREE.PerspectiveCamera(50, w / h, 0.1, 100);
-    this._camera.position.set(0, 0.5, 5.5);
-
-    this._renderer = new THREE.WebGLRenderer({ canvas: this._canvas, antialias: true });
-    this._renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this._renderer.setSize(w, h);
-
-    // Lights
-    const ambient = new THREE.AmbientLight(0x9090c0, 0.6);
-    this._scene.add(ambient);
-    const sun = new THREE.DirectionalLight(0xffffff, 1.2);
-    sun.position.set(3, 5, 4);
-    this._scene.add(sun);
-  }
-
-  _buildFigure(personalityData) {
-    // Remove old figure if switching
-    if (this._group) this._scene.remove(this._group);
-    this._arms = [];
-    this._group = new THREE.Group();
-    this._scene.add(this._group);
-
-    const name = personalityData ? personalityData.name : 'The Sage';
-    const [hh, bh] = PERSONALITY_COLORS[name] || [45, 200];
-
-    const headMat = new THREE.MeshLambertMaterial({ color: hsl(hh, 55, 45) });
-    const bodyMat = new THREE.MeshLambertMaterial({ color: hsl(bh, 60, 38) });
-    const eyeMat  = new THREE.MeshLambertMaterial({ color: hsl(hh, 20, 15) });
-
-    const deg = d => d * Math.PI / 180;
-
-    // Body
-    const bodyGroup = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(1, 1.4, 0.75), bodyMat);
-    bodyGroup.add(body);
-    this._group.add(bodyGroup);
-
-    // Head
-    this._headGroup = new THREE.Group();
-    const head = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.1, 1.0), headMat);
-    this._headGroup.add(head);
-    this._headGroup.position.y = 1.35;
-    this._group.add(this._headGroup);
-
-    // Eyes
-    const eyeGeo = new THREE.SphereGeometry(0.1, 8, 6);
-    const eyesGroup = new THREE.Group();
-    eyesGroup.position.z = 0.5;
-    eyesGroup.position.y = 0.08;
-    for (let i = 0; i < 2; i++) {
-      const eye = new THREE.Mesh(eyeGeo, eyeMat);
-      eye.position.x = (i === 0 ? 1 : -1) * 0.27;
-      eyesGroup.add(eye);
-    }
-    this._headGroup.add(eyesGroup);
-
-    // Arms
-    const armH = 0.9;
-    const armGeo = new THREE.BoxGeometry(0.22, armH, 0.22);
-    for (let i = 0; i < 2; i++) {
-      const m = i === 0 ? 1 : -1;
-      const ag = new THREE.Group();
-      const arm = new THREE.Mesh(armGeo, bodyMat);
-      arm.position.y = -armH * 0.5;
-      ag.add(arm);
-      ag.position.set(m * 0.7, 0.55, 0);
-      ag.rotation.z = deg(18 * m);
-      bodyGroup.add(ag);
-      this._arms.push(ag);
-    }
-
-    // Legs
-    const legGeo = new THREE.BoxGeometry(0.28, 0.55, 0.3);
-    for (let i = 0; i < 2; i++) {
-      const m = i === 0 ? 1 : -1;
-      const leg = new THREE.Mesh(legGeo, bodyMat);
-      leg.position.set(m * 0.25, -1.1, 0);
-      bodyGroup.add(leg);
-    }
-
-    // Center figure
-    this._group.position.y = -0.3;
+    this._canvas.width = w;
+    this._canvas.height = h;
+    _drawCrest(this._ctx, w, h, this._hh, this._bh, this._initials, pulse);
   }
 
   _startAnimation() {
-    if (this._gsapTween) this._gsapTween.kill();
-
-    const hasGsap = typeof gsap !== 'undefined' && gsap && typeof gsap.timeline === 'function';
-    if (hasGsap) {
-      // Gentle idle: bob up/down + slow y-rotation + arm sway
-      this._gsapTween = gsap.timeline({ repeat: -1, yoyo: true });
-      this._gsapTween.to(this._params, {
-        y: 0.18,
-        armRot: 0.22,
-        duration: 1.4,
-        ease: 'sine.inOut',
-      });
-
-      gsap.to(this._params, {
-        ry: Math.PI * 2,
-        duration: 22,
-        repeat: -1,
-        ease: 'none',
-      });
-    }
-
-    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    // Render loop
+    if (!this._ctx || typeof requestAnimationFrame !== 'function') return;
     const tick = () => {
+      if (this._destroyed) return;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const t = (now - this._startTime) / 1000;
+      const pulse = Math.sin(t * 2.0) * 0.5 + 0.5;
+      this._renderFrame(pulse);
       this._rafId = requestAnimationFrame(tick);
-      if (!hasGsap) {
-        const t = ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime) / 1000;
-        this._params.y = Math.sin(t * 2.2) * 0.09 + 0.09;
-        this._params.armRot = (Math.sin(t * 2.2) * 0.5 + 0.5) * 0.22;
-        this._params.ry = (t * Math.PI * 2) / 22;
-      }
-      this._group.position.y = this._params.y - 0.3;
-      this._group.rotation.y = this._params.ry;
-      for (let i = 0; i < this._arms.length; i++) {
-        const m = i === 0 ? 1 : -1;
-        this._arms[i].rotation.z = (0.314 + this._params.armRot) * m;
-      }
-      this._renderer.render(this._scene, this._camera);
     };
-    tick();
+    this._rafId = requestAnimationFrame(tick);
   }
 
   switchPersonality(personalityData) {
-    this._buildFigure(personalityData);
+    const name = personalityData && personalityData.name ? personalityData.name : 'The Sage';
+    const [hh, bh] = PERSONALITY_COLORS[name] || [45, 200];
+    this._hh = hh;
+    this._bh = bh;
+    this._initials = name.replace(/^The\s+/i, '').slice(0, 2).toUpperCase() || 'DM';
+    this._renderFrame(0.5);
   }
 
   destroy() {
-    if (this._rafId != null) cancelAnimationFrame(this._rafId);
-    if (this._gsapTween) this._gsapTween.kill();
-    if (this._renderer && typeof this._renderer.dispose === 'function') this._renderer.dispose();
+    this._destroyed = true;
+    if (this._rafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
   }
 }
 
@@ -1580,24 +1513,7 @@ class FallbackAvatar {
       const h = this._canvas.offsetHeight || 200;
       this._canvas.width = w;
       this._canvas.height = h;
-      ctx.clearRect(0, 0, w, h);
-      const grad = ctx.createRadialGradient(w / 2, h / 2 - 10, 12, w / 2, h / 2, w * 0.65);
-      grad.addColorStop(0, `hsl(${hh}, 50%, 36%)`);
-      grad.addColorStop(1, `hsl(${bh}, 45%, 10%)`);
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      ctx.beginPath();
-      ctx.arc(w / 2, h / 2, 48, 0, Math.PI * 2);
-      ctx.fillStyle = `hsl(${bh}, 45%, 18%)`;
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = `hsl(${hh}, 65%, 55%)`;
-      ctx.stroke();
-      ctx.fillStyle = `hsl(${hh}, 80%, 78%)`;
-      ctx.font = '600 32px Georgia, serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(initials, w / 2, h / 2);
+      _drawCrest(ctx, w, h, hh, bh, initials, 0.5);
     } else if (this._fallbackEl) {
       if (this._canvas && this._canvas.classList) this._canvas.classList.add('hidden');
       if (this._fallbackEl.classList) this._fallbackEl.classList.remove('hidden');
@@ -1611,12 +1527,8 @@ class FallbackAvatar {
 }
 
 function createDmAvatar(canvas, personalityData) {
-  if (typeof THREE !== 'undefined' && THREE && canvas) {
-    try {
-      return new DmAvatar(canvas, personalityData);
-    } catch (_err) {
-      // Fall through cleanly when WebGL or CDN animation libraries are unavailable.
-    }
+  if (canvas && typeof canvas.getContext === 'function' && canvas.getContext('2d')) {
+    return new DmAvatar(canvas, personalityData);
   }
   return new FallbackAvatar(canvas, personalityData);
 }

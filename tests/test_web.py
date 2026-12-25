@@ -881,23 +881,43 @@ const fakeCanvas = {
 const avatar = mod.exports.createDmAvatar(fakeCanvas, { name: 'The Sage' });
 avatar.switchPersonality({ name: 'The Warden' });
 avatar.destroy();
-console.log(JSON.stringify({ ok: Boolean(avatar), ops: fakeCtx.ops }));
+const fallbackEl = { textContent: '', title: '', style: {}, classList: { add() {}, remove() {} } };
+const noCtxCanvas = {
+  offsetWidth: 180,
+  offsetHeight: 200,
+  classList: { add() {}, remove() {} },
+  getContext() { return null; },
+};
+const fallbackSandbox = {
+  module: { exports: {} },
+  exports: {},
+  console,
+  document: {
+    getElementById(id) { return id === 'avatar-fallback' ? fallbackEl : null; },
+    querySelectorAll() { return []; },
+  },
+};
+vm.runInNewContext(code, fallbackSandbox);
+const fbAvatar = fallbackSandbox.module.exports.createDmAvatar(noCtxCanvas, { name: 'The Bard' });
+fbAvatar.destroy();
+console.log(JSON.stringify({ ok: Boolean(avatar), ops: fakeCtx.ops, fallbackText: fallbackEl.textContent }));
 """
     out = json.loads(_run_node(script))
     assert out["ok"] is True
     assert len(out["ops"]) > 0
     assert any("clear" == op for op in out["ops"])
+    assert out["fallbackText"] == "BA"
 
 
-def test_index_html_defers_cdn_scripts_for_offline_safety():
-    from pathlib import Path
-
-    html = (
-        Path(__file__).resolve().parent.parent / "src" / "interface" / "static" / "index.html"
-    ).read_text(encoding="utf-8")
-    for needle in ("three.min.js", "gsap.min.js", "/static/app.js"):
-        line = next(ln for ln in html.splitlines() if needle in ln)
-        assert "defer" in line
+def test_web_assets_contain_no_external_urls(client):
+    for path in ("/", "/static/style.css", "/static/app.js"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        body = resp.text
+        assert "http://" not in body, f"Unexpected http:// URL in {path}"
+        assert "https://" not in body, f"Unexpected https:// URL in {path}"
+    index_html = client.get("/").text
+    assert '<script defer src="/static/app.js"></script>' in index_html
 
 
 def test_frontend_submit_locks_input_shows_thinking_and_prevents_double_submit():

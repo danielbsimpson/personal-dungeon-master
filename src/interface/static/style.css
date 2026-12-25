@@ -20,8 +20,8 @@
   --red:          #c94c4c;
   --blue:         #4c7bc9;
   --purple:       #8c4cc9;
-  --font-heading: 'Cinzel', serif;
-  --font-body:    'Crimson Text', Georgia, serif;
+  --font-heading: 'Palatino Linotype', 'Book Antiqua', Palatino, Georgia, serif;
+  --font-body:    Georgia, 'Times New Roman', serif;
   --radius:       6px;
   --sidebar-w:    220px;
   --sidebar-r-w:  300px;
