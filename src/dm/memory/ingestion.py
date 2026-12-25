@@ -170,8 +170,9 @@ class MemoryIngestion:
         speaker: str | None = None,
         session_window: int = 20,
         on_episode: Callable[[str], None] | None = None,
+        on_before_enqueue: Callable[[], None] | None = None,
     ) -> str:
-        """Append the turn to *session*, notify *on_episode*, and enqueue ingestion."""
+        """Append the turn to *session*, notify callbacks, and enqueue ingestion."""
         stored_input = f"[{speaker}] {player_input}" if speaker else player_input
         source_description = (
             f"Gameplay turn (player: {speaker})" if speaker else "Gameplay turn"
@@ -195,6 +196,9 @@ class MemoryIngestion:
             max_history = max(session_window, 20)
             if len(self._recorded_turns) > max_history:
                 self._recorded_turns = self._recorded_turns[-max_history:]
+
+        if on_before_enqueue is not None:
+            on_before_enqueue()
 
         self.enqueue(
             lambda: self.ingest_episode(

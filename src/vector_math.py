@@ -20,9 +20,9 @@ def cosine_similarity(
     vb = np.asarray(b, dtype=np.float32)
     if va.size == 0 or vb.size == 0:
         return 0.0
-    na = float(np.linalg.norm(va))
-    nb = float(np.linalg.norm(vb))
-    denom = na * nb
+    na = np.linalg.norm(va)
+    nb = np.linalg.norm(vb)
+    denom = float(na * nb)
     if na == 0.0 or nb == 0.0 or denom == 0.0:
         return 0.0
-    return float(np.dot(va, vb)) / denom
+    return float(np.dot(va, vb) / denom)

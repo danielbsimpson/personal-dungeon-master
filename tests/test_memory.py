@@ -556,10 +556,9 @@ class TestEmbeddingAndCompressionSettings:
         assert mock_llm_cls.call_args.kwargs["config"].base_url == "http://localhost:8080/v1"
         assert mock_emb_cls.call_args.kwargs["config"].base_url == "http://localhost:8080/v1"
 
-    async def test_build_system_prompt_respects_memory_compression_setting(self) -> None:
+    @staticmethod
+    def _compression_campaign_and_rules():
         from src.campaign.parser import AbilityScores, Character, ParsedCampaign
-        from src.config import Settings
-        from src.dm.context_builder import build_system_prompt
         from src.rules.loader import RulesReference
 
         campaign = ParsedCampaign(
@@ -587,6 +586,13 @@ class TestEmbeddingAndCompressionSettings:
         )
         campaign.index.retrieve.return_value = [MagicMock()]
         rules = RulesReference(edition="5e", sections={"core": "core"})
+        return campaign, rules
+
+    async def test_build_system_prompt_respects_memory_compression_setting(self) -> None:
+        from src.config import Settings
+        from src.dm.context_builder import build_system_prompt
+
+        campaign, rules = self._compression_campaign_and_rules()
 
         def _make_mem(compression_enabled: bool) -> MagicMock:
             mem = MagicMock()
@@ -637,38 +643,11 @@ class TestEmbeddingAndCompressionSettings:
     async def test_build_system_prompt_uses_real_memory_manager_settings(
         self, tmp_path: Path
     ) -> None:
-        from src.campaign.parser import AbilityScores, Character, ParsedCampaign
         from src.config import Settings
         from src.dm.context_builder import build_system_prompt
         from src.dm.memory.manager import MemoryManager
-        from src.rules.loader import RulesReference
 
-        campaign = ParsedCampaign(
-            summary="Summary",
-            characters=[
-                Character(
-                    name="Aldric",
-                    character_class="Fighter",
-                    level=1,
-                    hit_points=10,
-                    armor_class=14,
-                    speed=30,
-                    proficiency_bonus=2,
-                    passive_perception=10,
-                    ability_scores=AbilityScores(),
-                    raw_markdown="",
-                )
-            ],
-            creatures=[],
-            scenes=["Scene 1"],
-            scene_titles=["Scene 1"],
-            raw_book="Scene 1",
-            chunks=[MagicMock()],
-            index=MagicMock(chunk_embeddings=[[1.0]]),
-        )
-        campaign.index.retrieve.return_value = [MagicMock()]
-        rules = RulesReference(edition="5e", sections={"core": "core"})
-
+        campaign, rules = self._compression_campaign_and_rules()
         manager = MemoryManager(
             memory_dir=tmp_path,
             settings=Settings(
@@ -701,37 +680,10 @@ class TestEmbeddingAndCompressionSettings:
         assert "Compressed segment" in prompt
 
     async def test_build_system_prompt_ignores_private_settings_attribute(self) -> None:
-        from src.campaign.parser import AbilityScores, Character, ParsedCampaign
         from src.config import Settings
         from src.dm.context_builder import build_system_prompt
-        from src.rules.loader import RulesReference
 
-        campaign = ParsedCampaign(
-            summary="Summary",
-            characters=[
-                Character(
-                    name="Aldric",
-                    character_class="Fighter",
-                    level=1,
-                    hit_points=10,
-                    armor_class=14,
-                    speed=30,
-                    proficiency_bonus=2,
-                    passive_perception=10,
-                    ability_scores=AbilityScores(),
-                    raw_markdown="",
-                )
-            ],
-            creatures=[],
-            scenes=["Scene 1"],
-            scene_titles=["Scene 1"],
-            raw_book="Scene 1",
-            chunks=[MagicMock()],
-            index=MagicMock(chunk_embeddings=[[1.0]]),
-        )
-        campaign.index.retrieve.return_value = [MagicMock()]
-        rules = RulesReference(edition="5e", sections={"core": "core"})
-
+        campaign, rules = self._compression_campaign_and_rules()
         mem = MagicMock()
         mem.settings = None
         mem._settings = Settings(compression_enabled=True)

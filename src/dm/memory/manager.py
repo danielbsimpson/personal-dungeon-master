@@ -233,7 +233,6 @@ class MemoryManager:
         assert self._lifecycle.session is not None, "Call load() before record_turn()"
         assert self._lifecycle.graph is not None, "Call load() before record_turn()"
 
-        self._lifecycle.record_turn_number(turn)
         await self._ingestion.record_turn(
             session=self._lifecycle.session,
             graph=self._lifecycle.graph,
@@ -243,6 +242,7 @@ class MemoryManager:
             speaker=speaker,
             session_window=self._settings.session_window,
             on_episode=self._retrieval.record_episode,
+            on_before_enqueue=lambda: self._lifecycle.record_turn_number(turn),
         )
 
     # ------------------------------------------------------------------

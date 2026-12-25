@@ -138,27 +138,30 @@ class MemoryRetrieval:
         parts = [p for p in [raptor_context, graph_context] if p]
         return "\n\n---\n\n".join(parts) if parts else ""
 
-    async def get_entities(self, graph: GraphitiStore) -> list[dict]:
-        """Return all stored Entity nodes, degrading gracefully on error."""
+    async def _run_graph_list_query(
+        self,
+        op_name: str,
+        query_fn: Callable[[], Awaitable[list[dict]]],
+    ) -> list[dict]:
+        """Run a graph listing/search query with shared health tracking and fallback."""
         try:
-            entities = await graph.get_entities()
-            self._health.clear_issue("graph_search")
-            return entities
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Graph entity listing failed (%s); returning empty list.", exc)
-            self._record_graph_search_error(exc)
-            return []
-
-    async def search_entity(self, graph: GraphitiStore, name: str) -> list[dict]:
-        """Return edges related to *name*, degrading gracefully on error."""
-        try:
-            results = await graph.search_entity(name)
+            results = await query_fn()
             self._health.clear_issue("graph_search")
             return results
         except Exception as exc:  # noqa: BLE001
-            log.warning("Graph entity search failed (%s); returning empty list.", exc)
+            log.warning("Graph %s failed (%s); returning empty list.", op_name, exc)
             self._record_graph_search_error(exc)
             return []
+
+    async def get_entities(self, graph: GraphitiStore) -> list[dict]:
+        """Return all stored Entity nodes, degrading gracefully on error."""
+        return await self._run_graph_list_query("entity listing", graph.get_entities)
+
+    async def search_entity(self, graph: GraphitiStore, name: str) -> list[dict]:
+        """Return edges related to *name*, degrading gracefully on error."""
+        return await self._run_graph_list_query(
+            "entity search", lambda: graph.search_entity(name)
+        )
 
     async def rebuild_raptor(
         self,

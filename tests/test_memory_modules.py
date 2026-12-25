@@ -232,6 +232,32 @@ class TestMemoryIngestion:
             "Good reply",
         ]
 
+    async def test_record_turn_skips_before_enqueue_when_session_append_fails(
+        self,
+    ) -> None:
+        health = MemoryHealthTracker()
+        ingestion = MemoryIngestion(health)
+        session = MagicMock(spec=SessionStore)
+        session.append = MagicMock(side_effect=OSError("disk full"))
+        graph = AsyncMock()
+        called = False
+
+        def _mark() -> None:
+            nonlocal called
+            called = True
+
+        with pytest.raises(OSError, match="disk full"):
+            await ingestion.record_turn(
+                session=session,
+                graph=graph,
+                player_input="Hello",
+                dm_response="Hi",
+                turn=1,
+                on_before_enqueue=_mark,
+            )
+        assert called is False
+        assert ingestion.has_pending is False
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # MemoryRetrieval
