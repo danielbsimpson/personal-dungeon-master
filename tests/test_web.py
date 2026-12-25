@@ -952,7 +952,9 @@ def test_web_assets_contain_no_external_urls(client):
     assert '<script type="module" src="/static/app.js"></script>' in index_html
     assert '<script defer src="/static/app.js"></script>' not in index_html
 
-    import_re = re.compile(r"""import\s+(?:[^'"]+?\s+from\s+)?['"]([^'"]+)['"]""")
+    import_re = re.compile(
+        r"""(?:(?:import|export)\s+[^'";]+?\s+from\s+|import\s+|import\s*\(\s*)['"]([^'"]+)['"]"""
+    )
     for asset_url in js_assets:
         rel = asset_url.removeprefix("/static/")
         source_file = (static_dir / rel).resolve()
@@ -1121,10 +1123,7 @@ const makeEl = (tag = 'div', id = '') => {
     children,
     classList: {
       add(...cs) {
-        cs.forEach(c => {
-          classes.add(c);
-          if (!this._sync) return;
-        });
+        cs.forEach(c => classes.add(c));
         this._syncClass();
       },
       remove(...cs) {

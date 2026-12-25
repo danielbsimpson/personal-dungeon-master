@@ -87,14 +87,30 @@ export function createChatController({
     scrollToBottom();
   }
 
+  function recordDmEl(el) {
+    if (!el) return;
+    const lastTurn = state.turnHistory[state.turnHistory.length - 1];
+    if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(el);
+  }
+
+  function setWaitingControls() {
+    setInputEnabled(false);
+    if (interruptBtn) interruptBtn.classList.remove('hidden');
+    if (sendBtn) sendBtn.classList.add('hidden');
+  }
+
+  function rollModeTag(item) {
+    if (item.advantage) return ' <span class="roll-mode-tag">ADV</span>';
+    if (item.disadvantage) return ' <span class="roll-mode-tag">DISADV</span>';
+    return '';
+  }
+
   function appendRollCard(result) {
     if (!chatLog) return;
     const modStr = result.modifier > 0 ? `+${result.modifier}` :
                    result.modifier < 0 ? `${result.modifier}` : '';
     const hasMode = result.advantage || result.disadvantage;
-    const modeTag = result.advantage
-      ? ' <span class="roll-mode-tag">ADV</span>'
-      : (result.disadvantage ? ' <span class="roll-mode-tag">DISADV</span>' : '');
+    const modeTag = rollModeTag(result);
     let rollsStr = 'physical roll';
     if (result.rolls && result.rolls.length > 0) {
       rollsStr = result.rolls.join(', ');
@@ -129,8 +145,7 @@ export function createChatController({
     `;
     chatLog.appendChild(div);
     if (state.streaming || state.pending || state.awaitingRoll) {
-      const lastTurn = state.turnHistory[state.turnHistory.length - 1];
-      if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(div);
+      recordDmEl(div);
     }
     scrollToBottom();
   }
@@ -167,9 +182,7 @@ export function createChatController({
     hideThinkingIndicator();
     state.pending = false;
     state.streaming = true;
-    setInputEnabled(false);
-    if (interruptBtn) interruptBtn.classList.remove('hidden');
-    if (sendBtn) sendBtn.classList.add('hidden');
+    setWaitingControls();
 
     const wrap = document.createElement('div');
     wrap.innerHTML = '<div class="msg-label">Dungeon Master</div>';
@@ -177,8 +190,7 @@ export function createChatController({
     bubble.className = 'msg-dm streaming';
     wrap.appendChild(bubble);
     chatLog.appendChild(wrap);
-    const lastTurn = state.turnHistory[state.turnHistory.length - 1];
-    if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(wrap);
+    recordDmEl(wrap);
     state.currentDmBubble = bubble;
     state.currentDmBubble._rawText = '';
     scrollToBottom();
@@ -227,9 +239,7 @@ export function createChatController({
     state.streaming = false;
     state.pending = false;
     state.awaitingRoll = true;
-    setInputEnabled(false);
-    if (interruptBtn) interruptBtn.classList.remove('hidden');
-    if (sendBtn) sendBtn.classList.add('hidden');
+    setWaitingControls();
 
     const card = document.createElement('div');
     card.className = 'roll-prompt-card';
@@ -246,9 +256,7 @@ export function createChatController({
 
       const spec = document.createElement('div');
       spec.className = 'roll-prompt-spec';
-      const modeTag = req.advantage
-        ? ' <span class="roll-mode-tag">ADV</span>'
-        : (req.disadvantage ? ' <span class="roll-mode-tag">DISADV</span>' : '');
+      const modeTag = rollModeTag(req);
       spec.innerHTML = `<strong>${escapeHtml(req.label)}</strong>${modeTag}<span class="roll-expr">${escapeHtml(req.expression || ('d' + req.die))}</span>`;
 
       const input = document.createElement('input');
@@ -333,8 +341,7 @@ export function createChatController({
     card.appendChild(actions);
 
     chatLog.appendChild(card);
-    const lastTurn = state.turnHistory[state.turnHistory.length - 1];
-    if (lastTurn && Array.isArray(lastTurn.dmEls)) lastTurn.dmEls.push(card);
+    recordDmEl(card);
     scrollToBottom();
     if (inputs[0]) inputs[0].focus();
   }
@@ -474,9 +481,7 @@ export function createChatController({
       return;
     }
     state.pending = true;
-    setInputEnabled(false);
-    if (interruptBtn) interruptBtn.classList.remove('hidden');
-    if (sendBtn) sendBtn.classList.add('hidden');
+    setWaitingControls();
     showThinkingIndicator('Retrying last turn…');
     sendWs({ type: 'retry' });
   }
@@ -537,9 +542,7 @@ export function createChatController({
     }
     appendPlayerMessage(text);
     state.pending = true;
-    setInputEnabled(false);
-    if (interruptBtn) interruptBtn.classList.remove('hidden');
-    if (sendBtn) sendBtn.classList.add('hidden');
+    setWaitingControls();
     showThinkingIndicator('DM is thinking…');
     const payload = { type: 'message', content: text };
     if (state.queuedManualRolls.length > 0) {
@@ -576,6 +579,7 @@ export function createChatController({
     sendWs,
     handleServerMsg,
     clearTurnDmEls,
+    recordDmEl,
     showThinkingIndicator,
     hideThinkingIndicator,
     disableOpenRollPrompts,

@@ -263,8 +263,7 @@ export function createCommandController({
         const last = state.turnHistory[state.turnHistory.length - 1];
         chat.clearTurnDmEls(last);
         if (Array.isArray(data.data.rolls)) data.data.rolls.forEach(chat.appendRollCard);
-        const wrap = chat.appendDmMessage(data.data.response);
-        if (last && Array.isArray(last.dmEls) && wrap) last.dmEls.push(wrap);
+        chat.recordDmEl(chat.appendDmMessage(data.data.response));
       } else {
         chat.addSystemMsg((data.data && data.data.message) || 'Nothing to retry.');
       }
