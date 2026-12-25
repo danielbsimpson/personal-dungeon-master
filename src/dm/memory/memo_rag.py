@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 
-import numpy as np
+from src.vector_math import cosine_similarity
 
 log = logging.getLogger(__name__)
 
@@ -32,15 +32,6 @@ Extract {n} concise memory clues — short, specific facts about events, \
 characters, items, or locations that would be useful for future reference.
 
 Format: one clue per line, no numbering, no bullets. Be specific and factual."""
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    va = np.array(a, dtype=np.float32)
-    vb = np.array(b, dtype=np.float32)
-    na, nb = np.linalg.norm(va), np.linalg.norm(vb)
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return float(np.dot(va, vb) / (na * nb))
 
 
 @dataclass
@@ -149,7 +140,7 @@ class MemoRAGStore:
         if not self.clues:
             return []
         scored = [
-            (_cosine(query_embedding, c.embedding), c) for c in self.clues
+            (cosine_similarity(query_embedding, c.embedding), c) for c in self.clues
         ]
         scored.sort(key=lambda x: x[0], reverse=True)
         return [c for _, c in scored[:top_k]]

@@ -12,16 +12,8 @@ rather than isolated sentences torn from their surrounding scene.
 
 from __future__ import annotations
 
-import numpy as np
-
 from src.campaign.chunker import CampaignChunk
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    va = np.array(a, dtype=np.float32)
-    vb = np.array(b, dtype=np.float32)
-    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
-    return float(np.dot(va, vb) / denom) if denom else 0.0
+from src.vector_math import cosine_similarity
 
 
 def extract_segments(
@@ -83,7 +75,7 @@ def extract_segments(
             prev_chunk, prev_emb = chunk_by_idx[prev_idx]
             if progress_index is not None and prev_chunk.effective_scene_index > progress_index:
                 break
-            if _cosine(hit_emb, prev_emb) < adjacency_threshold:
+            if cosine_similarity(hit_emb, prev_emb) < adjacency_threshold:
                 break
             start = prev_idx
 
@@ -95,7 +87,7 @@ def extract_segments(
             next_chunk, next_emb = chunk_by_idx[next_idx]
             if progress_index is not None and next_chunk.effective_scene_index > progress_index:
                 break
-            if _cosine(hit_emb, next_emb) < adjacency_threshold:
+            if cosine_similarity(hit_emb, next_emb) < adjacency_threshold:
                 break
             end = next_idx
 

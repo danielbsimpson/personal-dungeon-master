@@ -590,7 +590,10 @@ class TestEmbeddingAndCompressionSettings:
 
         def _make_mem(compression_enabled: bool) -> MagicMock:
             mem = MagicMock()
-            mem._settings = Settings(compression_enabled=compression_enabled)
+            mem.settings = Settings(
+                compression_enabled=compression_enabled,
+                compression_max_passage_tokens=321,
+            )
             mem.campaign_progress = 0
             mem.embed = AsyncMock(return_value=[[1.0]])
             mem.get_context = AsyncMock(return_value="")
@@ -618,7 +621,142 @@ class TestEmbeddingAndCompressionSettings:
                 campaign, rules, _make_mem(True), current_text="look", llm_fn=llm_fn
             )
             assert mock_compress.await_count == 1
+            assert mock_compress.await_args.kwargs["max_passage_tokens"] == 321
             assert "Compressed segment" in prompt_on
+
+    def test_memory_manager_exposes_public_settings_property(
+        self, tmp_path: Path
+    ) -> None:
+        from src.config import Settings
+        from src.dm.memory.manager import MemoryManager
+
+        cfg = Settings(memory_dir=tmp_path, compression_enabled=True)
+        manager = MemoryManager(memory_dir=tmp_path, settings=cfg)
+        assert manager.settings is cfg
+
+    async def test_build_system_prompt_uses_real_memory_manager_settings(
+        self, tmp_path: Path
+    ) -> None:
+        from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+        from src.config import Settings
+        from src.dm.context_builder import build_system_prompt
+        from src.dm.memory.manager import MemoryManager
+        from src.rules.loader import RulesReference
+
+        campaign = ParsedCampaign(
+            summary="Summary",
+            characters=[
+                Character(
+                    name="Aldric",
+                    character_class="Fighter",
+                    level=1,
+                    hit_points=10,
+                    armor_class=14,
+                    speed=30,
+                    proficiency_bonus=2,
+                    passive_perception=10,
+                    ability_scores=AbilityScores(),
+                    raw_markdown="",
+                )
+            ],
+            creatures=[],
+            scenes=["Scene 1"],
+            scene_titles=["Scene 1"],
+            raw_book="Scene 1",
+            chunks=[MagicMock()],
+            index=MagicMock(chunk_embeddings=[[1.0]]),
+        )
+        campaign.index.retrieve.return_value = [MagicMock()]
+        rules = RulesReference(edition="5e", sections={"core": "core"})
+
+        manager = MemoryManager(
+            memory_dir=tmp_path,
+            settings=Settings(
+                memory_dir=tmp_path,
+                compression_enabled=True,
+                compression_max_passage_tokens=250,
+            ),
+        )
+        manager.embed = AsyncMock(return_value=[[1.0]])  # type: ignore[method-assign]
+        manager.get_context = AsyncMock(return_value="")  # type: ignore[method-assign]
+
+        llm_fn = AsyncMock(return_value="compressed")
+        with (
+            patch(
+                "src.dm.context_builder.extract_segments",
+                return_value=["Original segment"],
+            ),
+            patch(
+                "src.dm.context_builder.compress",
+                new_callable=AsyncMock,
+                return_value="Compressed segment",
+            ) as mock_compress,
+        ):
+            prompt = await build_system_prompt(
+                campaign, rules, manager, current_text="look", llm_fn=llm_fn
+            )
+
+        assert mock_compress.await_count == 1
+        assert mock_compress.await_args.kwargs["max_passage_tokens"] == 250
+        assert "Compressed segment" in prompt
+
+    async def test_build_system_prompt_ignores_private_settings_attribute(self) -> None:
+        from src.campaign.parser import AbilityScores, Character, ParsedCampaign
+        from src.config import Settings
+        from src.dm.context_builder import build_system_prompt
+        from src.rules.loader import RulesReference
+
+        campaign = ParsedCampaign(
+            summary="Summary",
+            characters=[
+                Character(
+                    name="Aldric",
+                    character_class="Fighter",
+                    level=1,
+                    hit_points=10,
+                    armor_class=14,
+                    speed=30,
+                    proficiency_bonus=2,
+                    passive_perception=10,
+                    ability_scores=AbilityScores(),
+                    raw_markdown="",
+                )
+            ],
+            creatures=[],
+            scenes=["Scene 1"],
+            scene_titles=["Scene 1"],
+            raw_book="Scene 1",
+            chunks=[MagicMock()],
+            index=MagicMock(chunk_embeddings=[[1.0]]),
+        )
+        campaign.index.retrieve.return_value = [MagicMock()]
+        rules = RulesReference(edition="5e", sections={"core": "core"})
+
+        mem = MagicMock()
+        mem.settings = None
+        mem._settings = Settings(compression_enabled=True)
+        mem.campaign_progress = 0
+        mem.embed = AsyncMock(return_value=[[1.0]])
+        mem.get_context = AsyncMock(return_value="")
+
+        llm_fn = AsyncMock(return_value="compressed")
+        with (
+            patch(
+                "src.dm.context_builder.extract_segments",
+                return_value=["Original segment"],
+            ),
+            patch(
+                "src.dm.context_builder.compress",
+                new_callable=AsyncMock,
+                return_value="Compressed segment",
+            ) as mock_compress,
+        ):
+            prompt = await build_system_prompt(
+                campaign, rules, mem, current_text="look", llm_fn=llm_fn
+            )
+
+        assert mock_compress.await_count == 0
+        assert "Original segment" in prompt
 
 
 # ─────────────────────────────────────────────────────────────────────────────

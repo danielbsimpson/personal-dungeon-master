@@ -16,6 +16,8 @@ from typing import Awaitable, Callable
 
 import numpy as np
 
+from src.vector_math import cosine_similarity
+
 
 @dataclass
 class CampaignChunk:
@@ -40,11 +42,6 @@ class CampaignChunk:
 def _sentences(text: str) -> list[str]:
     """Split text into sentences using a simple regex heuristic."""
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-
-
-def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    return float(np.dot(a, b) / denom) if denom else 0.0
 
 
 async def semantic_chunk(
@@ -83,7 +80,7 @@ async def semantic_chunk(
     consecutive = 0
 
     for i in range(1, len(sentences)):
-        sim = _cosine(vectors[i - 1], vectors[i])
+        sim = cosine_similarity(vectors[i - 1], vectors[i])
         consecutive += 1
 
         force_split = consecutive >= max_chunk_sentences

@@ -28,13 +28,9 @@ from src.campaign.bm25_index import BM25CampaignIndex
 from src.campaign.chunker import CampaignChunk
 from src.campaign.fusion import rrf
 from src.campaign.header import with_header
+from src.vector_math import cosine_similarity
 
 log = logging.getLogger(__name__)
-
-
-def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    return float(np.dot(a, b) / denom) if denom else 0.0
 
 
 @dataclass
@@ -164,11 +160,11 @@ class CampaignIndex:
         if not self.act_summaries or not self.chunks:
             return []
 
-        q = np.array(query_embedding, dtype=np.float32)
+        q = np.asarray(query_embedding, dtype=np.float32)
 
         # Pass 1: find the most relevant acts
         act_scores = [
-            _cosine(q, np.array(s.embedding, dtype=np.float32))
+            cosine_similarity(q, s.embedding)
             for s in self.act_summaries
         ]
         best_act_indices = sorted(
@@ -194,7 +190,7 @@ class CampaignIndex:
 
         chunk_scores = [
             (
-                _cosine(q, np.array(self.chunk_embeddings[i], dtype=np.float32)),
+                cosine_similarity(q, self.chunk_embeddings[i]),
                 c,
             )
             for i, c in candidate_chunks

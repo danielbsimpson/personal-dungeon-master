@@ -32,6 +32,8 @@ from typing import Awaitable, Callable
 from src.campaign.compressor import compress
 from src.campaign.parser import AbilityScores, Character, Creature, ParsedCampaign
 from src.campaign.segment_extractor import extract_segments
+from src.config import Settings
+from src.config import settings as _default_cfg
 from src.dm.memory.character_state import (
     CharacterLiveState,
     CharacterStateStore,
@@ -522,12 +524,9 @@ async def build_system_prompt(
                 )
                 # Phase F + G: compress when enabled both for this state and in settings.
                 if segments and retrieval_cfg.compress and llm_fn is not None:
-                    from src.config import Settings
-                    from src.config import settings as _default_cfg
-
-                    _mem_cfg = getattr(memory, "_settings", None)
-                    _cfg = _mem_cfg if isinstance(_mem_cfg, Settings) else _default_cfg
-                    if _cfg.compression_enabled:
+                    raw_settings = getattr(memory, "settings", None)
+                    cfg = raw_settings if isinstance(raw_settings, Settings) else _default_cfg
+                    if cfg.compression_enabled:
                         compressed: list[str] = []
                         for seg in segments:
                             compressed.append(
@@ -535,7 +534,7 @@ async def build_system_prompt(
                                     seg,
                                     query,
                                     llm_fn,
-                                    max_passage_tokens=_cfg.compression_max_passage_tokens,
+                                    max_passage_tokens=cfg.compression_max_passage_tokens,
                                 )
                             )
                         segments = compressed

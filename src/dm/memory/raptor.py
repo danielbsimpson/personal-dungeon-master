@@ -24,6 +24,8 @@ from typing import Awaitable, Callable
 
 import numpy as np
 
+from src.vector_math import cosine_similarity
+
 log = logging.getLogger(__name__)
 
 _SUMMARISE_PROMPT = """\
@@ -35,15 +37,6 @@ Episodes to summarise:
 Write a concise 2-3 sentence summary of the most important events, \
 characters encountered, and decisions made. Focus on information that will \
 be useful for future context."""
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    va = np.array(a, dtype=np.float32)
-    vb = np.array(b, dtype=np.float32)
-    na, nb = np.linalg.norm(va), np.linalg.norm(vb)
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return float(np.dot(va, vb) / (na * nb))
 
 
 @dataclass
@@ -275,7 +268,7 @@ class RaptorTree:
         weights = level_weights or {}
         scored: list[tuple[float, RaptorNode]] = []
         for node in self.nodes:
-            sim = _cosine(query_embedding, node.embedding)
+            sim = cosine_similarity(query_embedding, node.embedding)
             w = weights.get(node.level, 1.0)
             scored.append((sim * w, node))
 
