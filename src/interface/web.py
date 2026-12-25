@@ -332,7 +332,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
         return {
             "command": "journal",
             "data": entities,
-            "memory_health": _memory_health_payload(session.memory),
+            "memory_health": _memory_health_payload(session.memory, consume=True),
         }
 
     if cmd == "graph":
@@ -343,7 +343,7 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
             "command": "graph",
             "entity": body.entity,
             "data": results,
-            "memory_health": _memory_health_payload(session.memory),
+            "memory_health": _memory_health_payload(session.memory, consume=True),
         }
 
     if cmd == "roll":

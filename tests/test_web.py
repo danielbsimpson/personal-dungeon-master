@@ -1530,30 +1530,46 @@ def test_status_returns_active_party_member_in_data(client):
     assert [c["name"] for c in body["party"]] == ["Aldric", "Mira"]
 
 
-def test_journal_and_graph_include_degraded_memory_health(client):
+def test_journal_and_graph_include_degraded_memory_health(client, tmp_path):
+    from src.config import Settings
+    from src.dm.memory.manager import MemoryManager
     from src.interface import web as web_mod
 
     session, sid = _make_mock_session("health-journal-graph")
-    session.memory.get_entities = AsyncMock(return_value=[])
-    session.memory.search_entity = AsyncMock(return_value=[])
-    session.memory.is_degraded = True
-    session.memory.health_issues = {"graph_search": "Graph memory search failed"}
-    session.memory.consume_health_warnings = MagicMock(
-        return_value=["Graph memory search failed"]
+    real_memory = MemoryManager(
+        memory_dir=tmp_path,
+        settings=Settings(memory_dir=tmp_path, raptor_enabled=False, memorag_enabled=False),
     )
+    real_memory._campaign_name = "test-camp"
+    mock_graph = MagicMock()
+    mock_graph.get_entities = AsyncMock(side_effect=RuntimeError("graph offline"))
+    mock_graph.search_entity = AsyncMock(side_effect=RuntimeError("graph offline"))
+    real_memory._graph = mock_graph
+    session.memory = real_memory
 
     with patch.dict(web_mod._sessions, {sid: session}):
         j_resp = client.post(f"/session/{sid}/command", json={"command": "journal"})
+        j_repeat = client.post(f"/session/{sid}/command", json={"command": "journal"})
         g_resp = client.post(
             f"/session/{sid}/command", json={"command": "graph", "entity": "Aela"}
         )
 
     assert j_resp.status_code == 200
+    assert j_repeat.status_code == 200
     assert g_resp.status_code == 200
     assert j_resp.json()["memory_health"]["degraded"] is True
-    assert "Graph memory search failed" in j_resp.json()["memory_health"]["warnings"]
+    assert any("graph offline" in w for w in j_resp.json()["memory_health"]["warnings"])
+    # Same failure is not re-emitted as duplicate chat warnings on repeated calls.
+    assert j_repeat.json()["memory_health"]["degraded"] is True
+    assert j_repeat.json()["memory_health"]["warnings"] == []
     assert g_resp.json()["memory_health"]["degraded"] is True
-    assert "Graph memory search failed" in g_resp.json()["memory_health"]["warnings"]
+    assert g_resp.json()["memory_health"]["warnings"] == []
+
+    # Recovery clears degraded state.
+    mock_graph.get_entities = AsyncMock(return_value=[])
+    with patch.dict(web_mod._sessions, {sid: session}):
+        recovered = client.post(f"/session/{sid}/command", json={"command": "journal"})
+    assert recovered.json()["memory_health"]["degraded"] is False
 
 
 def test_dead_party_to_dict_helper_removed():

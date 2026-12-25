@@ -15,14 +15,9 @@ from __future__ import annotations
 import re
 
 _SECTION_HEADING_RE = re.compile(r"^##\s+", re.MULTILINE)
-_NUMBERED_HEADING_RE = re.compile(
-    r"^##\s+(?:Act|Scene|Chapter|Part)\s+(\d+)\b",
-    re.IGNORECASE,
-)
-_ROW_MARKER_RE = re.compile(
-    r"\b(?:Act|Scene|Chapter|Part)\s+(\d+)\b",
-    re.IGNORECASE,
-)
+_PROGRESS_MARKER = r"(?:Act|Scene|Chapter|Part)\s+(\d+)\b"
+_NUMBERED_HEADING_RE = re.compile(rf"^##\s+{_PROGRESS_MARKER}", re.IGNORECASE)
+_ROW_MARKER_RE = re.compile(rf"\b{_PROGRESS_MARKER}", re.IGNORECASE)
 
 
 def revealed_text(scenes: list[str], progress: int) -> str:
@@ -95,11 +90,11 @@ def revealed_npc_notes(npc_notes: str, progress: int) -> str:
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         sections.append(text[start:end].strip())
 
-    numbered: list[int] = []
-    for sec in sections:
-        nm = _NUMBERED_HEADING_RE.match(sec)
-        if nm:
-            numbered.append(int(nm.group(1)))
+    parsed_sections = [
+        (sec, int(m.group(1)) if (m := _NUMBERED_HEADING_RE.match(sec)) else None)
+        for sec in sections
+    ]
+    numbered = [num for _, num in parsed_sections if num is not None]
 
     if not numbered:
         return text
@@ -111,10 +106,9 @@ def revealed_npc_notes(npc_notes: str, progress: int) -> str:
     if preamble:
         kept.append(preamble)
 
-    for sec in sections:
-        nm = _NUMBERED_HEADING_RE.match(sec)
-        if nm:
-            if (int(nm.group(1)) - base_num) <= max_progress:
+    for sec, num in parsed_sections:
+        if num is not None:
+            if (num - base_num) <= max_progress:
                 kept.append(sec)
         elif re.match(r"^##\s+Quick\s+Reference\b", sec, re.IGNORECASE):
             kept.append(_filter_quick_reference(sec, base_num, max_progress))

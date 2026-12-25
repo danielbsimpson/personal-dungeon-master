@@ -1400,14 +1400,21 @@ const PERSONALITY_COLORS = {
   'The Mentor':      [150, 160],   // teal head, green body
 };
 
-function _drawCrest(ctx, w, h, hh, bh, initials, pulse) {
+function _personalityVisual(personalityData) {
+  const name = personalityData && personalityData.name ? personalityData.name : 'The Sage';
+  const [accentHue, baseHue] = PERSONALITY_COLORS[name] || [45, 200];
+  const initials = name.replace(/^The\s+/i, '').slice(0, 2).toUpperCase() || 'DM';
+  return { name, accentHue, baseHue, initials };
+}
+
+function _drawCrest(ctx, w, h, accentHue, baseHue, initials, pulse) {
   ctx.clearRect(0, 0, w, h);
   const cx = w / 2;
   const cy = h / 2;
 
   const grad = ctx.createRadialGradient(cx, cy - 10, 10, cx, cy, w * 0.65);
-  grad.addColorStop(0, `hsl(${hh}, 50%, ${Math.round(32 + pulse * 6)}%)`);
-  grad.addColorStop(1, `hsl(${bh}, 45%, 10%)`);
+  grad.addColorStop(0, `hsl(${accentHue}, 50%, ${Math.round(32 + pulse * 6)}%)`);
+  grad.addColorStop(1, `hsl(${baseHue}, 45%, 10%)`);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
@@ -1415,19 +1422,19 @@ function _drawCrest(ctx, w, h, hh, bh, initials, pulse) {
   ctx.beginPath();
   ctx.arc(cx, cy, 56 + pulse * 4, 0, Math.PI * 2);
   ctx.lineWidth = 1.5;
-  ctx.strokeStyle = `hsla(${hh}, 70%, 62%, ${(0.25 + pulse * 0.25).toFixed(2)})`;
+  ctx.strokeStyle = `hsla(${accentHue}, 70%, 62%, ${(0.25 + pulse * 0.25).toFixed(2)})`;
   ctx.stroke();
 
   // Inner medallion
   ctx.beginPath();
   ctx.arc(cx, cy, 46, 0, Math.PI * 2);
-  ctx.fillStyle = `hsl(${bh}, 45%, 16%)`;
+  ctx.fillStyle = `hsl(${baseHue}, 45%, 16%)`;
   ctx.fill();
   ctx.lineWidth = 2;
-  ctx.strokeStyle = `hsl(${hh}, 65%, 55%)`;
+  ctx.strokeStyle = `hsl(${accentHue}, 65%, 55%)`;
   ctx.stroke();
 
-  ctx.fillStyle = `hsl(${hh}, 80%, 80%)`;
+  ctx.fillStyle = `hsl(${accentHue}, 80%, 80%)`;
   ctx.font = '600 32px Georgia, serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -1444,9 +1451,7 @@ class DmAvatar {
     this._rafId = null;
     this._destroyed = false;
     this._startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    this._hh = 45;
-    this._bh = 200;
-    this._initials = 'DM';
+    this._visual = _personalityVisual(personalityData);
 
     this.switchPersonality(personalityData);
     this._startAnimation();
@@ -1460,7 +1465,8 @@ class DmAvatar {
     const h = this._canvas.offsetHeight || 200;
     this._canvas.width = w;
     this._canvas.height = h;
-    _drawCrest(this._ctx, w, h, this._hh, this._bh, this._initials, pulse);
+    const { accentHue, baseHue, initials } = this._visual;
+    _drawCrest(this._ctx, w, h, accentHue, baseHue, initials, pulse);
   }
 
   _startAnimation() {
@@ -1477,11 +1483,7 @@ class DmAvatar {
   }
 
   switchPersonality(personalityData) {
-    const name = personalityData && personalityData.name ? personalityData.name : 'The Sage';
-    const [hh, bh] = PERSONALITY_COLORS[name] || [45, 200];
-    this._hh = hh;
-    this._bh = bh;
-    this._initials = name.replace(/^The\s+/i, '').slice(0, 2).toUpperCase() || 'DM';
+    this._visual = _personalityVisual(personalityData);
     this._renderFrame(0.5);
   }
 
@@ -1502,28 +1504,13 @@ class FallbackAvatar {
   }
 
   switchPersonality(personalityData) {
-    const name = personalityData && personalityData.name ? personalityData.name : 'The Sage';
-    const [hh, bh] = PERSONALITY_COLORS[name] || [45, 200];
-    const initials = name.replace(/^The\s+/i, '').slice(0, 2).toUpperCase() || 'DM';
-    const ctx = this._canvas && typeof this._canvas.getContext === 'function'
-      ? this._canvas.getContext('2d')
-      : null;
-
-    if (ctx) {
-      if (this._canvas.classList) this._canvas.classList.remove('hidden');
-      if (this._fallbackEl && this._fallbackEl.classList) this._fallbackEl.classList.add('hidden');
-      const w = this._canvas.offsetWidth || 180;
-      const h = this._canvas.offsetHeight || 200;
-      this._canvas.width = w;
-      this._canvas.height = h;
-      _drawCrest(ctx, w, h, hh, bh, initials, 0.5);
-    } else if (this._fallbackEl) {
-      if (this._canvas && this._canvas.classList) this._canvas.classList.add('hidden');
-      if (this._fallbackEl.classList) this._fallbackEl.classList.remove('hidden');
-      this._fallbackEl.textContent = initials;
-      this._fallbackEl.title = name;
-      this._fallbackEl.style.background = `radial-gradient(circle at 50% 40%, hsl(${hh}, 45%, 32%), hsl(${bh}, 45%, 10%))`;
-    }
+    const { name, accentHue, baseHue, initials } = _personalityVisual(personalityData);
+    if (!this._fallbackEl) return;
+    if (this._canvas && this._canvas.classList) this._canvas.classList.add('hidden');
+    if (this._fallbackEl.classList) this._fallbackEl.classList.remove('hidden');
+    this._fallbackEl.textContent = initials;
+    this._fallbackEl.title = name;
+    this._fallbackEl.style.background = `radial-gradient(circle at 50% 40%, hsl(${accentHue}, 45%, 32%), hsl(${baseHue}, 45%, 10%))`;
   }
 
   destroy() {}

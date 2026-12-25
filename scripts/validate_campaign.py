@@ -27,7 +27,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.campaign.loader import _REQUIRED_FILES  # noqa: E402
+from src.campaign.loader import _REQUIRED_FILES, validate_party  # noqa: E402
 from src.campaign.parser import (  # noqa: E402
     has_structured_scene_headings,
     parse_characters,
@@ -126,10 +126,13 @@ def _check_character(folder: Path) -> tuple[list[str], list[str]]:
         errors.append("character.md is empty.")
         return errors, warnings
 
-    characters = parse_characters(text)
-    if not characters:
-        errors.append("character.md: no playable characters could be parsed.")
+    try:
+        validate_party(text)
+    except ValueError as exc:
+        errors.append(f"character.md: {exc}")
         return errors, warnings
+
+    characters = parse_characters(text)
 
     for char in characters:
         label = char.name or "(unnamed)"
