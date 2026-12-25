@@ -1507,5 +1507,129 @@ console.log(JSON.stringify({
     assert out["afterPlainEnter"] == {"sent": 1, "prevented": True}
 
 
+def test_status_returns_active_party_member_in_data(client):
+    from src.interface import web as web_mod
+
+    session, sid = _make_mock_session("status-active-party")
+    aldric = _mock_character()
+    mira = _mock_character()
+    mira.name = "Mira"
+    mira.character_class = "Wizard"
+    mira.hit_points = 18
+    session.campaign.characters = [aldric, mira]
+    session.campaign.character = aldric
+    session.dm.campaign = session.campaign
+    session.dm.active_character_index = 1
+    session.dm.party_live_states = MagicMock(return_value={})
+
+    with patch.dict(web_mod._sessions, {sid: session}):
+        resp = client.post(f"/session/{sid}/command", json={"command": "status"})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["data"]["name"] == "Mira"
+    assert [c["name"] for c in body["party"]] == ["Aldric", "Mira"]
+
+
+def test_journal_and_graph_include_degraded_memory_health(client):
+    from src.interface import web as web_mod
+
+    session, sid = _make_mock_session("health-journal-graph")
+    session.memory.get_entities = AsyncMock(return_value=[])
+    session.memory.search_entity = AsyncMock(return_value=[])
+    session.memory.is_degraded = True
+    session.memory.health_issues = {"graph_search": "Graph memory search failed"}
+    session.memory.consume_health_warnings = MagicMock(
+        return_value=["Graph memory search failed"]
+    )
+
+    with patch.dict(web_mod._sessions, {sid: session}):
+        j_resp = client.post(f"/session/{sid}/command", json={"command": "journal"})
+        g_resp = client.post(
+            f"/session/{sid}/command", json={"command": "graph", "entity": "Aela"}
+        )
+
+    assert j_resp.status_code == 200
+    assert g_resp.status_code == 200
+    assert j_resp.json()["memory_health"]["degraded"] is True
+    assert "Graph memory search failed" in j_resp.json()["memory_health"]["warnings"]
+    assert g_resp.json()["memory_health"]["degraded"] is True
+    assert "Graph memory search failed" in g_resp.json()["memory_health"]["warnings"]
+
+
+def test_dead_party_to_dict_helper_removed():
+    import inspect
+
+    from src.interface import web as web_mod
+
+    assert not hasattr(web_mod, "_party_to_dict")
+    assert "settings" not in inspect.signature(web_mod.get_campaigns).parameters
+
+
+def test_frontend_render_command_result_updates_memory_health_badge():
+    import json
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appPath = process.argv[1];
+const code = fs.readFileSync(appPath, 'utf8');
+const makeEl = () => {
+  const classes = new Set(['hidden']);
+  return {
+    title: '',
+    textContent: '',
+    innerHTML: '',
+    scrollHeight: 0,
+    scrollTop: 0,
+    children: [],
+    appendChild(c) { this.children.push(c); },
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === true) classes.add(c);
+        else if (force === false) classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener() {},
+  };
+};
+const badge = makeEl();
+const chatLog = makeEl();
+const sandbox = {
+  module: { exports: {} },
+  exports: {},
+  console,
+  document: {
+    getElementById(id) {
+      if (id === 'memory-health-badge') return badge;
+      if (id === 'chat-log') return chatLog;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    createElement() { return makeEl(); },
+  },
+};
+vm.runInNewContext(code, sandbox);
+sandbox.module.exports.renderCommandResult({
+  command: 'journal',
+  data: [],
+  memory_health: { degraded: true, warnings: ['Graph search offline'] },
+});
+console.log(JSON.stringify({
+  badgeHidden: badge.classList.contains('hidden'),
+  badgeTitle: badge.title,
+  messages: chatLog.children.map(c => c.textContent),
+}));
+"""
+    out = json.loads(_run_node(script))
+    assert out["badgeHidden"] is False
+    assert "Graph search offline" in out["badgeTitle"]
+    assert any("Graph search offline" in m for m in out["messages"])
+
+
+
 
 

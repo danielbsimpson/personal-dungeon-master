@@ -49,7 +49,6 @@ from pydantic import BaseModel
 
 from src.campaign.loader import enrich_campaign, load_campaigns
 from src.campaign.parser import ParsedCampaign, parse_campaign
-from src.config import Settings
 from src.config import settings as _default_settings
 from src.dice.die import RollRequest, RollResult
 from src.dice.roller import roll as roll_dice
@@ -143,10 +142,9 @@ async def index() -> FileResponse:
 
 
 @app.get("/campaigns")
-async def get_campaigns(settings: Settings = None) -> list[dict]:
-    cfg = settings or _default_settings
+async def get_campaigns() -> list[dict]:
     try:
-        campaigns = load_campaigns(cfg.campaigns_dir)
+        campaigns = load_campaigns(_default_settings.campaigns_dir)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return [{"name": c.name} for c in campaigns]
@@ -299,8 +297,10 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
 
     if cmd == "status":
         party_payload = _party_sheet_payload(session.dm, fallback_campaign=session.campaign)
+        raw_idx = getattr(session.dm, "active_character_index", 0)
+        idx = raw_idx if isinstance(raw_idx, int) and 0 <= raw_idx < len(party_payload) else 0
         primary_data = (
-            party_payload[0]
+            party_payload[idx]
             if party_payload
             else _character_to_dict(session.campaign.character, None)
         )
@@ -329,13 +329,22 @@ async def handle_command(session_id: str, body: CommandRequest) -> dict:
 
     if cmd == "journal":
         entities = await session.memory.get_entities()
-        return {"command": "journal", "data": entities}
+        return {
+            "command": "journal",
+            "data": entities,
+            "memory_health": _memory_health_payload(session.memory),
+        }
 
     if cmd == "graph":
         if not body.entity:
             raise HTTPException(status_code=400, detail="entity is required for /graph")
         results = await session.memory.search_entity(body.entity)
-        return {"command": "graph", "entity": body.entity, "data": results}
+        return {
+            "command": "graph",
+            "entity": body.entity,
+            "data": results,
+            "memory_health": _memory_health_payload(session.memory),
+        }
 
     if cmd == "roll":
         if not body.expr:
@@ -1042,15 +1051,3 @@ def _character_to_dict(
             "equipment": equipment,
         })
     return data
-
-
-def _party_to_dict(
-    characters,
-    live_states: dict[str, CharacterLiveState] | None = None,
-) -> list[dict]:
-    """Serialise every party member for the ``/status`` response."""
-    states = live_states or {}
-    return [
-        _character_to_dict(char, states.get(getattr(char, "name", "")))
-        for char in characters
-    ]

@@ -1022,6 +1022,9 @@ function renderCommandResult(data) {
   if (data.ui_state) {
     updateSessionHeader(data.ui_state);
   }
+  if (data.memory_health) {
+    updateMemoryHealth(data.memory_health, true);
+  }
   if (data.command === 'status') {
     if (Array.isArray(data.party) && data.party.length > 0) {
       state.partyDetails = data.party;
@@ -1551,6 +1554,7 @@ if (typeof module !== 'undefined' && module.exports) {
     escapeHtml,
     renderMarkdown,
     renderPartySheet,
+    renderCommandResult,
     createDmAvatar,
     FallbackAvatar,
     DmAvatar,
