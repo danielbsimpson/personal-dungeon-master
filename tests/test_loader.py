@@ -1,5 +1,7 @@
 """Tests for the campaign loader (Phase 3)."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,28 @@ class TestLoadCampaigns:
         _make_valid_campaign(tmp_path, "campaign-a")
         campaigns = load_campaigns(tmp_path)
         assert [c.name for c in campaigns] == ["campaign-a", "campaign-b"]
+
+    def test_empty_character_sheet_rejected_on_load(self, tmp_path):
+        folder = _make_valid_campaign(tmp_path, "empty-char")
+        (folder / "character.md").write_text("   \n\n  ", encoding="utf-8")
+        with pytest.raises(ValueError, match="empty-char"):
+            load_campaigns(tmp_path)
+
+    def test_invalid_character_sheet_excluded_when_valid_campaign_present(self, tmp_path):
+        _make_valid_campaign(tmp_path, "valid-camp")
+        bad = _make_valid_campaign(tmp_path, "bad-char")
+        (bad / "character.md").write_text("Just prose, no character heading or stats.", encoding="utf-8")
+        campaigns = load_campaigns(tmp_path)
+        assert [c.name for c in campaigns] == ["valid-camp"]
+
+    def test_validate_party_raises_on_empty_or_unparseable_markdown(self):
+        from src.campaign.loader import validate_party
+
+        for bad in ("", "   \n", "no headings or stats"):
+            with pytest.raises(ValueError, match="character"):
+                validate_party(bad)
+
+        validate_party("## Hero\n")
 
 
 class TestEnrichCampaignCache:

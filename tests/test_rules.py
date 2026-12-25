@@ -1,5 +1,7 @@
 """Tests for the rules loader and reference system (Phase 4)."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 

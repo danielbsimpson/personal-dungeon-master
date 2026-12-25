@@ -43,6 +43,14 @@ def _find_book_file(folder: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def validate_party(markdown: str) -> None:
+    """Raise :class:`ValueError` if *markdown* yields zero playable characters."""
+    from src.campaign.parser import parse_characters
+
+    if not parse_characters(markdown):
+        raise ValueError("character.md contains no valid playable characters.")
+
+
 def load_campaigns(campaigns_dir: Path | None = None) -> list[Campaign]:
     """
     Scan *campaigns_dir* for valid campaign folders.
@@ -84,6 +92,12 @@ def load_campaigns(campaigns_dir: Path | None = None) -> list[Campaign]:
             errors.append(
                 f"  '{entry.name}' is missing: {', '.join(missing)}"
             )
+            continue
+
+        try:
+            validate_party((entry / "character.md").read_text(encoding="utf-8"))
+        except ValueError as exc:
+            errors.append(f"  '{entry.name}' has invalid character.md: {exc}")
             continue
 
         npcs_candidate = entry / "npcs.md"

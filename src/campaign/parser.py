@@ -23,6 +23,7 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from src.campaign.chunker import CampaignChunk
     from src.campaign.index import CampaignIndex
+    from src.campaign.loader import Campaign
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -376,9 +377,12 @@ def parse_characters(markdown: str) -> list[Character]:
     Parse a ``character.md`` file into an ordered list of :class:`Character`.
 
     Single-character files (fewer than two H1 headings) yield a one-element
-    list identical to :func:`parse_character`.  Multi-character (party) files
-    use each ``# Name`` H1 as the delimiter *and* the character's name.
+    list identical to :func:`parse_character`, or an empty list if *markdown*
+    is blank or contains no heading, class, or HP.  Multi-character (party)
+    files use each ``# Name`` H1 as the delimiter *and* the character's name.
     """
+    if not markdown.strip():
+        return []
     blocks = split_party(markdown)
     multi = len(blocks) > 1
     characters: list[Character] = []
@@ -388,6 +392,12 @@ def parse_characters(markdown: str) -> list[Character]:
             name_m = _H1_HEADING.match(block)
             if name_m:
                 char = char.model_copy(update={"name": name_m.group(1).strip()})
+        elif (
+            char.name == "Unknown"
+            and not char.character_class.strip()
+            and char.hit_points <= 0
+        ):
+            continue
         characters.append(char)
     return characters
 
@@ -879,11 +889,15 @@ _split_scenes = split_scenes
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def parse_campaign(campaign: "Campaign") -> ParsedCampaign:  # noqa: F821
+def parse_campaign(campaign: Campaign) -> ParsedCampaign:
     """Parse all files for *campaign* into a :class:`ParsedCampaign`."""
 
     summary = campaign.readme_path.read_text(encoding="utf-8")
     characters = parse_characters(campaign.character_path.read_text(encoding="utf-8"))
+    if not characters:
+        raise ValueError(
+            f"Campaign '{campaign.name}' character.md contains no valid playable characters."
+        )
     creatures = parse_creatures(campaign.creature_path.read_text(encoding="utf-8"))
     raw_book = campaign.book_path.read_text(encoding="utf-8")
     scene_titles, scenes = split_scenes(raw_book)

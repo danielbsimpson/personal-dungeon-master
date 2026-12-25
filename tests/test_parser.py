@@ -1,5 +1,7 @@
 """Tests for the campaign parser (Phase 3)."""
 
+from __future__ import annotations
+
 import pytest
 
 from src.campaign.loader import load_campaigns
@@ -300,6 +302,31 @@ class TestParseCharacters:
         assert aldric.hit_points == 28
         assert mira.character_class == "Wizard"
         assert mira.hit_points == 18
+
+    def test_empty_or_unstructured_character_sheet_returns_empty_list(self):
+        assert parse_characters("") == []
+        assert parse_characters("   \n\n  ") == []
+        assert parse_characters("no headings or stats here") == []
+
+    def test_parse_campaign_raises_on_empty_character_sheet(self, tmp_path):
+        from src.campaign.loader import Campaign
+
+        camp_dir = tmp_path / "empty"
+        camp_dir.mkdir()
+        (camp_dir / "README.md").write_text("# Empty\n", encoding="utf-8")
+        (camp_dir / "character.md").write_text("", encoding="utf-8")
+        (camp_dir / "creature.md").write_text("", encoding="utf-8")
+        (camp_dir / "empty.txt").write_text("## SCENE 1 — Start\nHi.", encoding="utf-8")
+        camp = Campaign(
+            name="empty",
+            path=camp_dir,
+            readme_path=camp_dir / "README.md",
+            character_path=camp_dir / "character.md",
+            creature_path=camp_dir / "creature.md",
+            book_path=camp_dir / "empty.txt",
+        )
+        with pytest.raises(ValueError, match="empty"):
+            parse_campaign(camp)
 
 
 class TestParsedCampaignAccessor:
