@@ -41,7 +41,7 @@ from src.dm.memory.character_state import (
 from src.dm.memory.manager import MemoryManager
 from src.dm.personality import DMPersonality
 from src.dm.retrieval_config import RetrievalConfig, get_retrieval_config
-from src.dm.spoiler_guard import revealed_text
+from src.dm.spoiler_guard import revealed_npc_notes, revealed_text
 from src.rules.loader import RulesReference
 from src.rules.reference import NarrativeState, get_relevant_rules
 
@@ -484,8 +484,14 @@ async def build_system_prompt(
         f"## CREATURE REFERENCE\n\n{_format_creatures(campaign.creatures)}"
     )
 
-    # 5b. Optional NPC guidance reference (e.g. campaigns/<name>/npcs.md)
-    npc_notes = (getattr(campaign, "npc_notes", "") or "").strip()
+    # 5b. Optional NPC guidance reference (e.g. campaigns/<name>/npcs.md),
+    #     filtered by the spoiler guard when organized into Act/Scene sections.
+    raw_npc_notes = (getattr(campaign, "npc_notes", "") or "").strip()
+    npc_notes = (
+        revealed_npc_notes(raw_npc_notes, memory.campaign_progress)
+        if raw_npc_notes
+        else ""
+    )
     npc_section = f"## NPC REFERENCE\n\n{npc_notes}" if npc_notes else ""
 
     # 6. Campaign book — use hierarchical index + RSE + BM25 fusion (Phases A–E)

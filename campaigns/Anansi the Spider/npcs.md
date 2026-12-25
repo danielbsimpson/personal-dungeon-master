@@ -73,4 +73,11 @@ Anansi is not a boss. He is not an encounter. He is the DM's most important tool
 | **What He Thinks of Strength** | Nothing in particular. Strength is common. He has met thousands of strong people. He remembers the clever ones. |
 | **On Nyame** | Anansi is loosely accountable to **Nyame**, the Sky God, who gave him all the world's stories to keep. Anansi finds the arrangement — in which he technically works for Nyame — very funny. He has never explained this joke to Nyame's satisfaction. |
 | **In Combat** | Anansi does not fight. If attacked, he vanishes to the ceiling as an enormous spider and does not return until the player stops. The tasks reset. The boon recedes. He allows the player back to the bargaining table exactly once more, and his amusement is visibly thinner the second time. A player who attacks him twice ends the session with nothing — Anansi does not punish this, he simply loses interest, which is its own answer. |
+
+---
+
+## Act 3 — The Resolution
+
+| Aspect | Notes |
+|---|---|
 | **The Silk Thread** | At the end, if the player exits with their boon, there will be a single thread of spider silk tied to their wrist. Anansi does not explain it. If asked, he has already left. The thread is permanent. It means something. The DM decides what. |

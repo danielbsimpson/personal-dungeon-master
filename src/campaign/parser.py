@@ -863,6 +863,10 @@ def split_scenes(raw_book: str) -> tuple[list[str], list[str]]:
         end = matches[i + 1].start() if i + 1 < len(matches) else len(raw_book)
         scenes.append(raw_book[start:end].strip())
 
+    preamble = raw_book[: matches[0].start()].strip()
+    if preamble:
+        scenes[0] = f"{preamble}\n\n{scenes[0]}"
+
     return titles, scenes
 
 

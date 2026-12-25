@@ -340,11 +340,31 @@ class TestAnansiCampaignParsing:
 
         at_start = revealed_text(anansi_parsed.scenes, 0)
         assert "Kumasi's Edge" in at_start
+        # Pre-Session Setup before Act 0 must be preserved
+        assert "Pre-Session Setup" in anansi_parsed.scenes[0]
+        assert "secretly want most" in at_start
         # Act 1 riddles, Act 2 twist, and Act 3 resolution must be hidden at progress 0
         assert "Riddle the First" not in at_start
         assert "The Task of Words" not in at_start
         assert "Who am I?" not in at_start
         assert "Thread of the Spider King" not in at_start
+
+    def test_readme_summary_is_spoiler_safe(self, anansi_parsed):
+        summary = anansi_parsed.summary
+        for spoiler in (
+            "Act 1",
+            "Act 2",
+            "Act 3",
+            "The Twist",
+            "open since they arrived",
+            "The Archivist",
+            "The Dreamer",
+            "Thread of the Spider King",
+            "silk tied to",
+            "Granddaughter",
+            "granddaughter",
+        ):
+            assert spoiler not in summary, f"Spoiler leaked in README.md: {spoiler}"
 
     def test_creatures_extracted_accurately_without_headers(self, anansi_parsed):
         names = [c.name for c in anansi_parsed.creatures]
@@ -410,16 +430,59 @@ class TestAnansiCampaignParsing:
         memory.campaign_progress = 0
         memory.get_context = AsyncMock(return_value="")
 
-        prompt = await build_system_prompt(anansi_parsed, rules, memory)
-        party_section = prompt.split("## PARTY\n\n", 1)[1].split("\n\n---\n\n", 1)[0]
+        prompt_0 = await build_system_prompt(anansi_parsed, rules, memory)
+        party_section = prompt_0.split("## PARTY\n\n", 1)[1].split(
+            "\n\n---\n\n## CREATURE REFERENCE", 1
+        )[0]
         assert "Kweku Mensah" in party_section
         assert "Quick Reference (All Characters)" not in party_section
-        assert "## NPC REFERENCE" in prompt
-        assert "Elder Kofi" in prompt
-        assert "The Archivist" in prompt
-        assert "The Dreamer" in prompt
-        # Progress 0 still hides future act secrets from the book section
-        assert "Riddle the First" not in prompt
+        assert "## NPC REFERENCE" in prompt_0
+        summary_section = prompt_0.split("## CAMPAIGN SUMMARY\n\n", 1)[1].split(
+            "\n\n---\n\n## PARTY", 1
+        )[0]
+        npc_section = prompt_0.split("## NPC REFERENCE\n\n", 1)[1].split(
+            "\n\n---\n\n## CAMPAIGN BOOK", 1
+        )[0]
+        book_section = prompt_0.split("## CAMPAIGN BOOK", 1)[1]
+        assert "Elder Kofi" in npc_section
+        assert "Anansi" in npc_section
+        # Progress 0 hides Act 1-3 twists from summary, NPC reference, and book
+        for spoiler in (
+            "The Archivist",
+            "The Dreamer",
+            "Riddle the First",
+            "open since they arrived",
+            "The Silk Thread",
+            "silk tied to",
+        ):
+            assert spoiler not in summary_section, f"Summary spoiler leaked: {spoiler}"
+            assert spoiler not in npc_section, f"NPC spoiler leaked: {spoiler}"
+            assert spoiler not in book_section, f"Book spoiler leaked: {spoiler}"
+
+        # Resolution twists must not appear anywhere in prompt_0
+        for twist in (
+            "Riddle the First",
+            "open since they arrived",
+            "The Silk Thread",
+            "silk tied to",
+        ):
+            assert twist not in prompt_0, f"Progress-0 twist leaked: {twist}"
+
+        memory.campaign_progress = 1
+        prompt_1 = await build_system_prompt(anansi_parsed, rules, memory)
+        npc_1 = prompt_1.split("## NPC REFERENCE\n\n", 1)[1].split(
+            "\n\n---\n\n## CAMPAIGN BOOK", 1
+        )[0]
+        assert "The Archivist" in npc_1
+        assert "The Dreamer" in npc_1
+        assert "The Silk Thread" not in npc_1
+
+        memory.campaign_progress = 3
+        prompt_3 = await build_system_prompt(anansi_parsed, rules, memory)
+        npc_3 = prompt_3.split("## NPC REFERENCE\n\n", 1)[1].split(
+            "\n\n---\n\n## CAMPAIGN BOOK", 1
+        )[0]
+        assert "The Silk Thread" in npc_3
 
 
 class TestCampaignValidatorAlignment:
