@@ -621,3 +621,51 @@ class TestTwoPhaseTurnFlow:
         assert flow3.pending_state.is_empty is True
         assert flow3.last_stream_interrupted is False
 
+    async def test_first_pass_and_stream_first_pass_clear_stale_pending_on_error(
+        self,
+    ) -> None:
+        flow, llm, prep, _commit = self._make_flow(complete_replies=["ok"])
+        flow.pending_state.set_pending_roll(_make_pending_roll_turn())
+        prep.side_effect = RuntimeError("prepare failed")
+        with pytest.raises(RuntimeError, match="prepare failed"):
+            await flow.first_pass("I try.")
+        assert flow.pending_state.is_empty is True
+
+        flow.pending_state.set_deferred_commit(
+            DeferredTurnCommit(player_input="stale", emitted_text="old")
+        )
+        with pytest.raises(RuntimeError, match="prepare failed"):
+            _ = [c async for c in flow.stream_first_pass("I try.")]
+        assert flow.pending_state.is_empty is True
+
+        # Also clear stale state when llm.complete fails after prepare_turn succeeds.
+        flow2, llm2, _prep2, _commit2 = self._make_flow()
+        flow2.pending_state.set_pending_roll(_make_pending_roll_turn())
+        llm2.complete = MagicMock(side_effect=RuntimeError("llm offline"))
+        with pytest.raises(RuntimeError, match="llm offline"):
+            await flow2.first_pass("I act.")
+        assert flow2.pending_state.is_empty is True
+
+    async def test_pending_roll_turn_copies_session_message_dicts(self) -> None:
+        flow, _llm, prep, _commit = self._make_flow(
+            complete_replies=["Roll! [ROLL: perception 1d20]"]
+        )
+        source_msg = {"role": "assistant", "content": "Original."}
+
+        async def _prep_with_msg(player_input: str, speaker: str | None = None) -> PreparedTurn:
+            return PreparedTurn(
+                player_input=player_input,
+                speaker=speaker,
+                system_prompt="SYS",
+                session_messages=(source_msg,),
+                messages=[{"role": "user", "content": player_input}],
+                narrative_state=NarrativeState.EXPLORATION,
+            )
+
+        prep.side_effect = _prep_with_msg
+        await flow.first_pass("I listen.")
+        source_msg["content"] = "Mutated."
+        assert flow.pending_turn is not None
+        assert flow.pending_turn.session_messages[0]["content"] == "Original."
+
+

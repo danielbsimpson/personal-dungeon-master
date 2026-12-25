@@ -145,18 +145,17 @@ def build_second_pass_messages(
     for r in roll_results:
         if not r.rolls:
             lines.append(f"• {r.label.title()}: total {r.total}")
-        elif r.modifier > 0:
-            rolls_str = ", ".join(str(x) for x in r.rolls)
+            continue
+        rolls_str = ", ".join(str(x) for x in r.rolls)
+        if r.modifier > 0:
             lines.append(
                 f"• {r.label.title()}: rolled {rolls_str} + {r.modifier} = {r.total}"
             )
         elif r.modifier < 0:
-            rolls_str = ", ".join(str(x) for x in r.rolls)
             lines.append(
                 f"• {r.label.title()}: rolled {rolls_str} - {abs(r.modifier)} = {r.total}"
             )
         else:
-            rolls_str = ", ".join(str(x) for x in r.rolls)
             lines.append(f"• {r.label.title()}: rolled {rolls_str} = {r.total}")
 
     roll_message = (
@@ -279,7 +278,7 @@ class CommitTurnCallback(Protocol):
         *,
         speaker: str | None = None,
         roll_results: list[RollResult] | None = None,
-    ) -> Any: ...
+    ) -> None: ...
 
 
 class TwoPhaseTurnFlow:
@@ -398,6 +397,7 @@ class TwoPhaseTurnFlow:
         self, player_input: str, speaker: str | None = None
     ) -> tuple[str, list[RollRequest]]:
         """Execute phase 1 synchronously and cache context for phase 2."""
+        self._pending.clear()
         prepared = await self._prepare_turn(player_input, speaker)
         first_response = self._llm.complete(
             prepared.messages,
@@ -411,7 +411,7 @@ class TwoPhaseTurnFlow:
                 first_response=first_response,
                 emitted_text="",
                 system_prompt=prepared.system_prompt,
-                session_messages=prepared.session_messages,
+                session_messages=tuple(dict(m) for m in prepared.session_messages),
                 speaker=speaker,
                 roll_requests=tuple(roll_requests),
             )
@@ -491,9 +491,9 @@ class TwoPhaseTurnFlow:
         defer_commit: bool = False,
     ) -> AsyncIterator[str]:
         """Stream phase-1 narration, pausing before any ``[ROLL: ...]`` tag."""
-        prepared = await self._prepare_turn(player_input, speaker)
         self._last_stream_interrupted = False
         self._pending.clear()
+        prepared = await self._prepare_turn(player_input, speaker)
 
         emitted_parts: list[str] = []
         tail_parts: list[str] = []
@@ -561,7 +561,7 @@ class TwoPhaseTurnFlow:
                         first_response=emitted_text + "".join(tail_parts),
                         emitted_text=emitted_text,
                         system_prompt=prepared.system_prompt,
-                        session_messages=prepared.session_messages,
+                        session_messages=tuple(dict(m) for m in prepared.session_messages),
                         speaker=speaker,
                         roll_requests=tuple(roll_requests),
                     )
