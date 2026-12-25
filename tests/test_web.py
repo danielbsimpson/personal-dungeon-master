@@ -792,17 +792,30 @@ def test_websocket_interrupt_during_roll_request_cancels_pending_rolls():
         _sessions.pop(sid, None)
 
 
-def _run_node(script: str) -> str:
+def _run_node_esm(script: str) -> str:
+    import json
+    import shutil
     import subprocess
+    import tempfile
     from pathlib import Path
 
-    app_js = (Path(__file__).resolve().parent.parent / "src" / "interface" / "static" / "app.js")
-    proc = subprocess.run(
-        ["node", "-e", script, str(app_js)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "interface" / "static"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_static = Path(tmpdir) / "static"
+        tmp_static.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(static_dir / "app.js", tmp_static / "app.js")
+        js_dir = static_dir / "js"
+        if js_dir.is_dir():
+            shutil.copytree(js_dir, tmp_static / "js")
+        (tmp_static / "package.json").write_text(
+            json.dumps({"type": "module"}), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script, str(tmp_static)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert proc.returncode == 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     return proc.stdout.strip()
 
@@ -811,13 +824,12 @@ def test_frontend_markdown_renders_separate_bullet_lists_distinctly():
     import json
 
     script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const appPath = process.argv[1];
-const code = fs.readFileSync(appPath, 'utf8');
-const mod = { exports: {} };
-const sandbox = { module: mod, exports: mod.exports, console };
-vm.runInNewContext(code, sandbox);
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const staticDir = process.argv[1];
+const mdMod = await import(pathToFileURL(path.join(staticDir, 'js', 'markdown.js')).href);
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
 const md = [
   'First list:',
   '- Alpha',
@@ -828,11 +840,15 @@ const md = [
   '- Gamma',
   '- Delta',
 ].join('\n');
-const html = mod.exports.renderMarkdown(md);
-console.log(JSON.stringify({ html }));
+const html = mdMod.renderMarkdown(md);
+console.log(JSON.stringify({
+  html,
+  appReexports: typeof appMod.renderMarkdown === 'function',
+}));
 """
-    out = json.loads(_run_node(script))
+    out = json.loads(_run_node_esm(script))
     html = out["html"]
+    assert out["appReexports"] is True
     assert html.count("<ul>") == 2
     assert html.count("</ul>") == 2
     assert "<p>Middle paragraph stays a paragraph.</p>" in html
@@ -842,20 +858,11 @@ def test_frontend_offline_avatar_fallback_without_three_or_gsap():
     import json
 
     script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const appPath = process.argv[1];
-const code = fs.readFileSync(appPath, 'utf8');
-const mod = { exports: {} };
-const sandbox = {
-  module: mod,
-  exports: mod.exports,
-  console,
-  THREE: undefined,
-  gsap: undefined,
-  devicePixelRatio: 1,
-};
-vm.runInNewContext(code, sandbox);
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const staticDir = process.argv[1];
+const avatarMod = await import(pathToFileURL(path.join(staticDir, 'js', 'avatar.js')).href);
 const fakeCtx = {
   ops: [],
   clearRect() { this.ops.push('clear'); },
@@ -877,61 +884,106 @@ const fakeCanvas = {
   classList: { add() {}, remove() {} },
   getContext(type) { return type === '2d' ? fakeCtx : null; },
 };
-const avatar = mod.exports.createDmAvatar(fakeCanvas, { name: 'The Sage' });
+const avatar = avatarMod.createDmAvatar(fakeCanvas, { name: 'The Sage' });
 avatar.switchPersonality({ name: 'The Warden' });
 avatar.destroy();
-const fallbackEl = { textContent: '', title: '', style: {}, classList: { add() {}, remove() {} } };
+
+// Explicit fallback element
+const explicitFallback = { textContent: '', title: '', style: {}, classList: { add() {}, remove() {} } };
 const noCtxCanvas = {
   offsetWidth: 180,
   offsetHeight: 200,
   classList: { add() {}, remove() {} },
   getContext() { return null; },
 };
-const fallbackSandbox = {
-  module: { exports: {} },
-  exports: {},
-  console,
-  document: {
-    getElementById(id) { return id === 'avatar-fallback' ? fallbackEl : null; },
-    querySelectorAll() { return []; },
-  },
+const fbExplicit = avatarMod.createDmAvatar(noCtxCanvas, { name: 'The Bard' }, explicitFallback);
+fbExplicit.destroy();
+
+// Default globalThis.document lookup fallback element
+const domFallback = { textContent: '', title: '', style: {}, classList: { add() {}, remove() {} } };
+globalThis.document = {
+  getElementById(id) { return id === 'avatar-fallback' ? domFallback : null; },
+  querySelectorAll() { return []; },
 };
-vm.runInNewContext(code, fallbackSandbox);
-const fbAvatar = fallbackSandbox.module.exports.createDmAvatar(noCtxCanvas, { name: 'The Bard' });
-fbAvatar.destroy();
-console.log(JSON.stringify({ ok: Boolean(avatar), ops: fakeCtx.ops, fallbackText: fallbackEl.textContent }));
+const fbDom = avatarMod.createDmAvatar(noCtxCanvas, { name: 'The Mentor' });
+fbDom.destroy();
+
+console.log(JSON.stringify({
+  ok: Boolean(avatar),
+  ops: fakeCtx.ops,
+  fallbackText: explicitFallback.textContent,
+  domFallbackText: domFallback.textContent,
+}));
 """
-    out = json.loads(_run_node(script))
+    out = json.loads(_run_node_esm(script))
     assert out["ok"] is True
     assert len(out["ops"]) > 0
     assert any("clear" == op for op in out["ops"])
     assert out["fallbackText"] == "BA"
+    assert out["domFallbackText"] == "ME"
 
 
 def test_web_assets_contain_no_external_urls(client):
-    for path in ("/", "/static/style.css", "/static/app.js"):
+    import re
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "interface" / "static"
+    js_assets = [
+        "/static/app.js",
+        "/static/js/markdown.js",
+        "/static/js/avatar.js",
+        "/static/js/party_sheet.js",
+        "/static/js/chat.js",
+        "/static/js/commands.js",
+    ]
+    for path in ["/", "/static/style.css", *js_assets]:
         resp = client.get(path)
-        assert resp.status_code == 200
+        assert resp.status_code == 200, f"Failed to load {path}"
         body = resp.text
         assert "http://" not in body, f"Unexpected http:// URL in {path}"
         assert "https://" not in body, f"Unexpected https:// URL in {path}"
+        if path.endswith(".js"):
+            content_type = resp.headers.get("content-type", "").lower()
+            assert "javascript" in content_type, (
+                f"Expected JavaScript MIME type for {path}, got {content_type!r}"
+            )
+
     index_html = client.get("/").text
-    assert '<script defer src="/static/app.js"></script>' in index_html
+    assert '<script type="module" src="/static/app.js"></script>' in index_html
+    assert '<script defer src="/static/app.js"></script>' not in index_html
+
+    import_re = re.compile(r"""import\s+(?:[^'"]+?\s+from\s+)?['"]([^'"]+)['"]""")
+    for asset_url in js_assets:
+        rel = asset_url.removeprefix("/static/")
+        source_file = (static_dir / rel).resolve()
+        source = source_file.read_text(encoding="utf-8")
+        for spec in import_re.findall(source):
+            assert spec.startswith(("./", "../")), (
+                f"Non-relative import {spec!r} in {asset_url}"
+            )
+            assert spec.endswith(".js"), (
+                f"Expected explicit .js extension for import {spec!r} in {asset_url}"
+            )
+            target = (source_file.parent / spec).resolve()
+            assert target.is_relative_to(static_dir.resolve()), (
+                f"Import {spec!r} escapes static dir in {asset_url}"
+            )
+            assert target.is_file(), f"Missing imported module {target} from {asset_url}"
+            target_url = "/static/" + target.relative_to(static_dir.resolve()).as_posix()
+            assert client.get(target_url).status_code == 200
 
 
 def test_frontend_submit_locks_input_shows_thinking_and_prevents_double_submit():
     import json
 
     script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const appPath = process.argv[1];
-const code = fs.readFileSync(appPath, 'utf8');
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const makeEl = (tag = 'div', id = '') => {
   const classes = new Set();
   const children = [];
-  const el = {
+  return {
     id,
     tagName: tag.toUpperCase(),
     value: '',
@@ -965,7 +1017,6 @@ const makeEl = (tag = 'div', id = '') => {
     querySelectorAll() { return []; },
     querySelector() { return null; },
   };
-  return el;
 };
 
 const els = {
@@ -975,50 +1026,46 @@ const els = {
   'interrupt-btn': makeEl('button', 'interrupt-btn'),
 };
 const sent = [];
-const mod = { exports: {} };
-const sandbox = {
-  module: mod,
-  exports: mod.exports,
-  console,
-  WebSocket: { OPEN: 1 },
-  document: {
-    getElementById: id => els[id] || null,
-    createElement: tag => makeEl(tag),
-    querySelectorAll: () => [],
-  },
+globalThis.WebSocket = { OPEN: 1 };
+globalThis.document = {
+  getElementById: id => els[id] || null,
+  createElement: tag => makeEl(tag),
+  querySelectorAll: () => [],
 };
-vm.runInNewContext(code, sandbox);
-mod.exports.state.ws = { readyState: 1, send: data => sent.push(JSON.parse(data)) };
+
+const staticDir = process.argv[1];
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
+appMod.state.ws = { readyState: 1, send: data => sent.push(JSON.parse(data)) };
 
 els['player-input'].value = 'I inspect the door.';
-mod.exports.sendMessage();
+appMod.sendMessage();
 const afterFirstSend = {
   disabled: els['player-input'].disabled,
   sendDisabled: els['send-btn'].disabled,
-  pending: mod.exports.state.pending,
+  pending: appMod.state.pending,
   hasThinking: els['chat-log'].children.some(c => (c.className || '').includes('msg-thinking')),
   sentCount: sent.length,
 };
 
 // Attempt duplicate submit while thinking
 els['player-input'].value = 'Duplicate click!';
-mod.exports.sendMessage();
+appMod.sendMessage();
 const afterDuplicate = {
   sentCount: sent.length,
-  pending: mod.exports.state.pending,
+  pending: appMod.state.pending,
 };
 
-mod.exports.finishStreaming();
+appMod.finishStreaming();
 const afterDone = {
   disabled: els['player-input'].disabled,
   sendDisabled: els['send-btn'].disabled,
-  pending: mod.exports.state.pending,
+  pending: appMod.state.pending,
   hasThinking: els['chat-log'].children.some(c => (c.className || '').includes('msg-thinking')),
 };
 
 console.log(JSON.stringify({ afterFirstSend, afterDuplicate, afterDone }));
 """
-    out = json.loads(_run_node(script))
+    out = json.loads(_run_node_esm(script))
     assert out["afterFirstSend"] == {
         "disabled": True,
         "sendDisabled": True,
@@ -1032,6 +1079,347 @@ console.log(JSON.stringify({ afterFirstSend, afterDuplicate, afterDone }));
         "sendDisabled": False,
         "pending": False,
         "hasThinking": False,
+    }
+
+
+def test_frontend_streaming_interrupt_and_two_phase_dice_prompt():
+    import json
+
+    script = r"""
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const makeEl = (tag = 'div', id = '') => {
+  const classes = new Set();
+  const children = [];
+  const listeners = {};
+  const matches = (node, sel) => {
+    if (sel.startsWith('.')) return (node.className || '').split(/\s+/).includes(sel.slice(1));
+    if (sel.includes(',')) return sel.split(',').some(s => matches(node, s.trim()));
+    return (node.tagName || '').toLowerCase() === sel.toLowerCase();
+  };
+  const collect = (node, sel, acc = []) => {
+    for (const c of node.children || []) {
+      if (matches(c, sel)) acc.push(c);
+      collect(c, sel, acc);
+    }
+    return acc;
+  };
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    className: '',
+    value: '',
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    style: {},
+    dataset: {},
+    scrollHeight: 120,
+    scrollTop: 0,
+    parentNode: null,
+    children,
+    classList: {
+      add(...cs) {
+        cs.forEach(c => {
+          classes.add(c);
+          if (!this._sync) return;
+        });
+        this._syncClass();
+      },
+      remove(...cs) {
+        cs.forEach(c => classes.delete(c));
+        this._syncClass();
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+        this._syncClass();
+      },
+      contains(c) { return classes.has(c) || (this._owner.className || '').split(/\s+/).includes(c); },
+      _owner: null,
+      _syncClass() {
+        const base = (this._owner.className || '').split(/\s+/).filter(Boolean);
+        for (const c of classes) if (!base.includes(c)) base.push(c);
+        this._owner.className = base.filter(c => classes.has(c) || !c).join(' ');
+      },
+    },
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    dispatch(ev, evtObj) { if (listeners[ev]) listeners[ev](evtObj); },
+    setAttribute() {},
+    focus() {},
+    appendChild(child) { child.parentNode = this; children.push(child); return child; },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) { children.splice(idx, 1); child.parentNode = null; }
+    },
+    querySelectorAll(sel) { return collect(this, sel); },
+    querySelector(sel) { return collect(this, sel)[0] || null; },
+  };
+};
+const initEl = (tag = 'div', id = '') => {
+  const el = makeEl(tag, id);
+  el.classList._owner = el;
+  return el;
+};
+
+const els = {
+  'chat-log': initEl('div', 'chat-log'),
+  'player-input': initEl('textarea', 'player-input'),
+  'send-btn': initEl('button', 'send-btn'),
+  'interrupt-btn': initEl('button', 'interrupt-btn'),
+};
+const sent = [];
+globalThis.WebSocket = { OPEN: 1 };
+globalThis.document = {
+  getElementById: id => els[id] || null,
+  createElement: tag => initEl(tag),
+  querySelectorAll: () => [],
+};
+
+const staticDir = process.argv[1];
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
+appMod.state.ws = { readyState: 1, send: data => sent.push(JSON.parse(data)) };
+
+els['player-input'].value = 'I strike!';
+appMod.sendMessage();
+appMod.handleServerMsg({ type: 'token', content: '**Clash!**' });
+const duringStream = {
+  streaming: appMod.state.streaming,
+  sendHidden: els['send-btn'].classList.contains('hidden'),
+  stopHidden: els['interrupt-btn'].classList.contains('hidden'),
+  bubbleHtml: appMod.state.currentDmBubble ? appMod.state.currentDmBubble.innerHTML : '',
+};
+
+appMod.handleServerMsg({
+  type: 'roll_request',
+  rolls: [
+    { label: 'attack', die: 20, expression: '1d20+5', advantage: true },
+    { label: 'damage', die: 6, expression: '2d6' },
+  ],
+});
+const cards = els['chat-log'].querySelectorAll('.roll-prompt-card');
+const card = cards[0];
+const inputs = card.querySelectorAll('input');
+const buttons = card.querySelectorAll('button');
+const submitBtn = buttons.find(b => b.textContent.includes('Submit'));
+const errEl = card.querySelector('.error-msg');
+
+inputs[0].value = 'abc';
+submitBtn.dispatch('click');
+const badValidation = {
+  errorHidden: errEl.classList.contains('hidden'),
+  errorText: errEl.textContent,
+  sentTypes: sent.map(s => s.type),
+};
+
+inputs[0].value = '17';
+inputs[1].value = '';
+submitBtn.dispatch('click');
+const afterRollSubmit = {
+  lastPayload: sent[sent.length - 1],
+  resolved: card.classList.contains('roll-prompt-card--resolved'),
+  disabledInputs: inputs.every(i => i.disabled),
+  pending: appMod.state.pending,
+};
+
+appMod.handleServerMsg({ type: 'token', content: 'A grazing hit.' });
+const streamingBubble = appMod.state.currentDmBubble;
+appMod.handleServerMsg({ type: 'interrupted' });
+const interruptedFlag = streamingBubble.classList.contains('interrupted');
+appMod.handleServerMsg({ type: 'done' });
+const afterDone = {
+  streaming: appMod.state.streaming,
+  inputDisabled: els['player-input'].disabled,
+  sendHidden: els['send-btn'].classList.contains('hidden'),
+  stopHidden: els['interrupt-btn'].classList.contains('hidden'),
+};
+
+console.log(JSON.stringify({
+  duringStream,
+  cardCount: cards.length,
+  badValidation,
+  afterRollSubmit,
+  interruptedFlag,
+  afterDone,
+}));
+"""
+    out = json.loads(_run_node_esm(script))
+    assert out["duringStream"]["streaming"] is True
+    assert out["duringStream"]["sendHidden"] is True
+    assert out["duringStream"]["stopHidden"] is False
+    assert "<strong>Clash!</strong>" in out["duringStream"]["bubbleHtml"]
+    assert out["cardCount"] == 1
+    assert out["badValidation"]["errorHidden"] is False
+    assert "whole number" in out["badValidation"]["errorText"].lower()
+    assert out["badValidation"]["sentTypes"] == ["message"]
+    assert out["afterRollSubmit"]["lastPayload"] == {
+        "type": "roll_response",
+        "rolls": [{"mode": "physical", "total": 17}, {"mode": "digital"}],
+    }
+    assert out["afterRollSubmit"]["resolved"] is True
+    assert out["afterRollSubmit"]["disabledInputs"] is True
+    assert out["afterRollSubmit"]["pending"] is True
+    assert out["interruptedFlag"] is True
+    assert out["afterDone"] == {
+        "streaming": False,
+        "inputDisabled": False,
+        "sendHidden": False,
+        "stopHidden": True,
+    }
+
+
+def test_frontend_slash_commands_confirm_modals_and_queued_rolls():
+    import json
+
+    script = r"""
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const makeEl = (tag = 'div', id = '') => {
+  const classes = new Set();
+  const children = [];
+  const listeners = {};
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    className: '',
+    value: '',
+    checked: false,
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    style: {},
+    dataset: {},
+    scrollHeight: 60,
+    scrollTop: 0,
+    children,
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+    dispatch(ev, evtObj) { if (listeners[ev]) listeners[ev](evtObj); },
+    appendChild(child) { children.push(child); return child; },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+    },
+    setAttribute() {},
+    focus() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+};
+
+const els = {
+  'chat-log': makeEl('div', 'chat-log'),
+  'player-input': makeEl('textarea', 'player-input'),
+  'send-btn': makeEl('button', 'send-btn'),
+  'interrupt-btn': makeEl('button', 'interrupt-btn'),
+  'queued-rolls-bar': makeEl('div', 'queued-rolls-bar'),
+  'roll-to-chat-toggle': makeEl('input', 'roll-to-chat-toggle'),
+  'confirm-modal': makeEl('div', 'confirm-modal'),
+  'confirm-modal-title': makeEl('h2', 'confirm-modal-title'),
+  'confirm-modal-message': makeEl('p', 'confirm-modal-message'),
+  'confirm-modal-cancel': makeEl('button', 'confirm-modal-cancel'),
+  'confirm-modal-ok': makeEl('button', 'confirm-modal-ok'),
+};
+els['confirm-modal'].classList.add('hidden');
+els['queued-rolls-bar'].classList.add('hidden');
+els['roll-to-chat-toggle'].checked = true;
+
+const fetchCalls = [];
+const wsCalls = [];
+globalThis.WebSocket = { OPEN: 1 };
+globalThis.fetch = async (url, opts) => {
+  fetchCalls.push({ url, body: JSON.parse(opts.body) });
+  return {
+    ok: true,
+    json: async () => ({ command: JSON.parse(opts.body).command, data: { message: 'ok', active_character: 'Mira' } }),
+  };
+};
+globalThis.document = {
+  getElementById: id => els[id] || null,
+  createElement: tag => makeEl(tag),
+  querySelectorAll: () => [],
+};
+
+const staticDir = process.argv[1];
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
+appMod.state.sessionId = 'sid-123';
+appMod.state.ws = { readyState: 1, send: data => wsCalls.push(JSON.parse(data)) };
+
+els['player-input'].value = '/hp -5';
+appMod.sendMessage();
+els['player-input'].value = '/party Mira';
+appMod.sendMessage();
+await new Promise(r => setTimeout(r, 10));
+
+const afterSlash = {
+  fetchBodies: fetchCalls.map(c => c.body),
+  wsCount: wsCalls.length,
+};
+
+els['player-input'].value = '/reset';
+appMod.sendMessage();
+const resetModalOpen = !els['confirm-modal'].classList.contains('hidden');
+const fetchCountBeforeConfirm = fetchCalls.length;
+els['confirm-modal-ok'].dispatch('click');
+await new Promise(r => setTimeout(r, 10));
+
+els['player-input'].value = '/fullreset';
+appMod.sendMessage();
+const fullResetTitle = els['confirm-modal-title'].textContent;
+els['confirm-modal-cancel'].dispatch('click');
+
+// Queue a roll and attach to next chat message
+const manualRoll = { label: 'check', die: 20, rolls: [15], modifier: 2, total: 17 };
+appMod.renderCommandResult({ command: 'roll', data: manualRoll });
+const barHiddenWhileQueued = els['queued-rolls-bar'].classList.contains('hidden');
+els['player-input'].value = 'I check for traps.';
+appMod.sendMessage();
+
+console.log(JSON.stringify({
+  afterSlash,
+  resetModalOpen,
+  fetchCountBeforeConfirm,
+  fetchCountAfterConfirm: fetchCalls.length,
+  lastConfirmedCmd: fetchCalls[fetchCalls.length - 1]?.body,
+  fullResetTitle,
+  barHiddenWhileQueued,
+  queuedAfterSend: appMod.state.queuedManualRolls.length,
+  barHiddenAfterSend: els['queued-rolls-bar'].classList.contains('hidden'),
+  sentMessage: wsCalls[0],
+}));
+"""
+    out = json.loads(_run_node_esm(script))
+    assert out["afterSlash"] == {
+        "fetchBodies": [
+            {"command": "hp", "hp": "-5"},
+            {"command": "party", "party": "Mira"},
+        ],
+        "wsCount": 0,
+    }
+    assert out["resetModalOpen"] is True
+    assert out["fetchCountBeforeConfirm"] == 2
+    assert out["fetchCountAfterConfirm"] == 3
+    assert out["lastConfirmedCmd"] == {"command": "reset"}
+    assert "Full" in out["fullResetTitle"]
+    assert out["barHiddenWhileQueued"] is False
+    assert out["queuedAfterSend"] == 0
+    assert out["barHiddenAfterSend"] is True
+    assert out["sentMessage"] == {
+        "type": "message",
+        "content": "I check for traps.",
+        "manual_rolls": [{"label": "check", "die": 20, "rolls": [15], "modifier": 2, "total": 17}],
     }
 
 
@@ -1374,10 +1762,8 @@ def test_ticket_13_frontend_controls_textarea_and_party_sheet_escaping():
         assert needle in html
 
     script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const appPath = process.argv[1];
-const code = fs.readFileSync(appPath, 'utf8');
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const makeEl = (tag = 'div', id = '') => {
   const classes = new Set();
@@ -1421,21 +1807,17 @@ const els = {
   'chat-log': makeEl('div', 'chat-log'),
 };
 const sent = [];
-const mod = { exports: {} };
-const sandbox = {
-  module: mod,
-  exports: mod.exports,
-  console,
-  WebSocket: { OPEN: 1 },
-  document: {
-    getElementById: id => els[id] || null,
-    createElement: tag => makeEl(tag),
-    querySelectorAll: () => [],
-  },
+globalThis.WebSocket = { OPEN: 1 };
+globalThis.document = {
+  getElementById: id => els[id] || null,
+  createElement: tag => makeEl(tag),
+  querySelectorAll: () => [],
 };
-vm.runInNewContext(code, sandbox);
 
-mod.exports.renderPartySheet([
+const staticDir = process.argv[1];
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
+
+appMod.renderPartySheet([
   {
     name: 'Aldric <script>',
     race: 'Human',
@@ -1477,7 +1859,7 @@ mod.exports.renderPartySheet([
 ], 'Aldric <script>');
 
 // Test Enter vs Shift+Enter on textarea
-mod.exports.state.ws = { readyState: 1, send: d => sent.push(JSON.parse(d)) };
+appMod.state.ws = { readyState: 1, send: d => sent.push(JSON.parse(d)) };
 els['player-input'].value = 'Line 1';
 let preventedShift = false;
 els['player-input'].dispatch('keydown', { key: 'Enter', shiftKey: true, preventDefault() { preventedShift = true; } });
@@ -1494,7 +1876,7 @@ console.log(JSON.stringify({
   afterPlainEnter,
 }));
 """
-    out = json.loads(_run_node(script))
+    out = json.loads(_run_node_esm(script))
     assert "&lt;script&gt;" in out["switcherHtml"]
     assert "<script>" not in out["switcherHtml"]
     assert "Mira" in out["switcherHtml"]
@@ -1585,10 +1967,9 @@ def test_frontend_render_command_result_updates_memory_health_badge():
     import json
 
     script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const appPath = process.argv[1];
-const code = fs.readFileSync(appPath, 'utf8');
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 const makeEl = () => {
   const classes = new Set(['hidden']);
   return {
@@ -1613,22 +1994,19 @@ const makeEl = () => {
 };
 const badge = makeEl();
 const chatLog = makeEl();
-const sandbox = {
-  module: { exports: {} },
-  exports: {},
-  console,
-  document: {
-    getElementById(id) {
-      if (id === 'memory-health-badge') return badge;
-      if (id === 'chat-log') return chatLog;
-      return null;
-    },
-    querySelectorAll() { return []; },
-    createElement() { return makeEl(); },
+globalThis.document = {
+  getElementById(id) {
+    if (id === 'memory-health-badge') return badge;
+    if (id === 'chat-log') return chatLog;
+    return null;
   },
+  querySelectorAll() { return []; },
+  createElement() { return makeEl(); },
 };
-vm.runInNewContext(code, sandbox);
-sandbox.module.exports.renderCommandResult({
+
+const staticDir = process.argv[1];
+const appMod = await import(pathToFileURL(path.join(staticDir, 'app.js')).href);
+appMod.renderCommandResult({
   command: 'journal',
   data: [],
   memory_health: { degraded: true, warnings: ['Graph search offline'] },
@@ -1639,7 +2017,7 @@ console.log(JSON.stringify({
   messages: chatLog.children.map(c => c.textContent),
 }));
 """
-    out = json.loads(_run_node(script))
+    out = json.loads(_run_node_esm(script))
     assert out["badgeHidden"] is False
     assert "Graph search offline" in out["badgeTitle"]
     assert any("Graph search offline" in m for m in out["messages"])

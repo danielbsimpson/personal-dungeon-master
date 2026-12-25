@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import mimetypes
 import threading
 import uuid
 from dataclasses import dataclass
@@ -90,6 +91,10 @@ _sessions: dict[str, SessionState] = {}
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="Personal Dungeon Master", docs_url=None, redoc_url=None)
+
+# Ensure browsers always receive a valid JavaScript MIME type for ES modules
+# (Windows registries occasionally map .js to text/plain).
+mimetypes.add_type("text/javascript", ".js")
 
 # Serve static files (HTML/CSS/JS) if the directory exists.
 if _STATIC_DIR.exists():
