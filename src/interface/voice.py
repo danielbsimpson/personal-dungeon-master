@@ -599,7 +599,7 @@ async def run_voice_session(
             if typed:
                 raw = typed
             else:
-                audio = record_until_enter(sample_rate=dm._settings.voice_sample_rate)
+                audio = record_until_enter(sample_rate=dm.voice_sample_rate)
                 with console.status("[cyan]Transcribing…[/cyan]", spinner="dots"):
                     raw = stt.transcribe(audio).strip()
                 if not raw:

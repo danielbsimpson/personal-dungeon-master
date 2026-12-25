@@ -688,9 +688,10 @@ class TestTwoPhaseRolls:
         dm = self._make_dm(first_response="Nothing happens.")
         _first, _reqs = await dm.first_pass("I wait.")
 
-        assert dm._pending_player_input == "I wait."
+        assert dm.pending_turn is not None
+        assert dm.pending_turn.player_input == "I wait."
         await dm.finalize_no_roll_turn("I wait.", "Nothing happens.")
-        assert dm._pending_player_input is None
+        assert dm.pending_turn is None
         dm._memory.record_turn.assert_called_once_with("I wait.", "Nothing happens.", 1, None)
 
 
@@ -1274,5 +1275,125 @@ class TestRetryAndUndo:
             2,
             "Mira",
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestTurnPipelineEncapsulation (Ticket #21)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestTurnPipelineEncapsulation:
+    def _make_dm(
+        self,
+        *,
+        settings=None,
+        complete_replies: list[str] | None = None,
+        stream_chunks: list[list[str]] | None = None,
+    ) -> DungeonMaster:
+        llm = MagicMock()
+        replies = list(complete_replies or ["Opening reply."])
+        c_idx = 0
+
+        def _complete(_messages, **_kwargs):
+            nonlocal c_idx
+            val = replies[min(c_idx, len(replies) - 1)]
+            c_idx += 1
+            return val
+
+        llm.complete = MagicMock(side_effect=_complete)
+        chunks_list = list(stream_chunks or [])
+        s_idx = 0
+
+        def _stream(_messages, **_kwargs):
+            nonlocal s_idx
+            seq = chunks_list[s_idx] if s_idx < len(chunks_list) else []
+            s_idx += 1
+            return iter(seq)
+
+        llm.stream = MagicMock(side_effect=_stream)
+        llm.context_window = 4096
+        memory = _make_memory(progress=0)
+        memory.flush_pending = AsyncMock()
+        memory.full_reset = AsyncMock()
+        memory.undo_last_turn = AsyncMock(return_value=None)
+        memory.schedule_raptor_rebuild = MagicMock()
+        return DungeonMaster(llm, _make_campaign(), _make_rules(), memory, settings=settings)
+
+    def test_public_settings_and_voice_sample_rate_accessors(self):
+        from src.config import Settings
+
+        cfg = Settings(voice_sample_rate=22050)
+        dm = self._make_dm(settings=cfg)
+        assert dm.settings is cfg
+        assert dm.voice_sample_rate == 22050
+
+    async def test_pending_turn_and_deferred_commit_clear_atomically_on_lifecycle_ops(self):
+        from src.dice.die import Die, RollResult
+
+        # Cleared on respond_with_rolls
+        dm = self._make_dm(
+            complete_replies=["Roll! [ROLL: stealth 1d20+2]", "Hidden."]
+        )
+        await dm.first_pass("I hide.")
+        assert dm.pending_turn is not None
+        assert dm.deferred_commit is None
+        res = RollResult(die=Die.D20, rolls=[12], modifier=2, total=14, label="stealth")
+        await dm.respond_with_rolls("I hide.", [res])
+        assert dm.pending_turn is None
+        assert dm.deferred_commit is None
+
+        # Cleared on commit_streamed_turn
+        dm2 = self._make_dm(stream_chunks=[["Quiet ", "hall."]])
+        _ = [c async for c in dm2.stream_first_pass("I wait.", defer_commit=True)]
+        assert dm2.pending_turn is None
+        assert dm2.deferred_commit is not None
+        await dm2.commit_streamed_turn()
+        assert dm2.deferred_commit is None
+
+        # Cleared on cancel_pending_rolls
+        dm3 = self._make_dm(stream_chunks=[["Hold! [ROLL: save 1d20]"]])
+        _ = [c async for c in dm3.stream_first_pass("I brace.")]
+        assert dm3.pending_turn is not None
+        await dm3.cancel_pending_rolls()
+        assert dm3.pending_turn is None
+        assert dm3.deferred_commit is None
+        assert dm3.last_stream_interrupted is True
+
+        # Cleared on full_reset (including last_stream_interrupted)
+        await dm3.full_reset()
+        assert dm3.pending_turn is None
+        assert dm3.deferred_commit is None
+        assert dm3.last_stream_interrupted is False
+
+        # Cleared on undo_last_turn
+        dm4 = self._make_dm(stream_chunks=[["Wait! [ROLL: perception 1d20]"]])
+        _ = [c async for c in dm4.stream_first_pass("I listen.")]
+        assert dm4.pending_turn is not None
+        await dm4.undo_last_turn()
+        assert dm4.pending_turn is None
+        assert dm4.deferred_commit is None
+
+    async def test_first_pass_and_stream_first_pass_share_flush_and_state_detection(self):
+        dm = self._make_dm(
+            complete_replies=["Combat begins!"],
+            stream_chunks=[["The goblin snarls."]],
+        )
+        await dm.first_pass("I attack the goblin!")
+        assert dm._memory.flush_pending.await_count == 1
+        assert dm.narrative_state == NarrativeState.COMBAT
+
+        await dm.finalize_no_roll_turn("I attack the goblin!", "Combat begins!")
+        _ = [c async for c in dm.stream_first_pass("The battle is over; I rest.")]
+        assert dm._memory.flush_pending.await_count == 2
+        assert dm.narrative_state == NarrativeState.REST
+
+    async def test_start_campaign_commits_without_advancing_scene_progress(self):
+        dm = self._make_dm(
+            complete_replies=["Welcome! You hear rumors of Scene Two: The Forest Path."]
+        )
+        await dm.start_campaign()
+        dm._memory.record_turn.assert_called_once()
+        dm._memory.advance_progress.assert_not_called()
+
 
 

@@ -487,3 +487,79 @@ async def test_voice_session_supports_party_commands_and_speaker_prefix(monkeypa
     ]
     assert dm.active_character.name == "Aldric Stormblade"
 
+
+async def test_voice_session_uses_public_voice_sample_rate_accessor(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.config import Settings
+    from src.dm.dungeon_master import DungeonMaster
+    from src.interface import voice
+
+    dm_base, mem = _make_voice_dm([])
+    cfg = Settings(voice_sample_rate=22050)
+    dm = DungeonMaster(
+        llm=dm_base._llm,
+        campaign=dm_base.campaign,
+        rules=dm_base.rules,
+        memory=mem,
+        settings=cfg,
+    )
+    dm.start_campaign = AsyncMock(return_value="Opening scene.")
+    dm.end_session = AsyncMock()
+
+    seen_sample_rates: list[int] = []
+    monkeypatch.setattr(voice, "_speak_text", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        voice,
+        "record_until_enter",
+        lambda sample_rate=16_000: seen_sample_rates.append(sample_rate) or [],
+    )
+
+    stt = MagicMock()
+    stt.transcribe = MagicMock(return_value="/quit")
+    inputs = iter(["", "/quit"])
+    monkeypatch.setattr(voice.console, "input", lambda *_a, **_kw: next(inputs))
+
+    await voice.run_voice_session(dm, mem, stt, MagicMock())
+    assert seen_sample_rates == [22050]
+
+    # Ensure Voice mode never reaches into private _settings.
+    class _NoPrivateSettingsDM:
+        has_saved_session = False
+        voice_sample_rate = 24000
+        last_roll_results: list = []
+
+        @property
+        def _settings(self):
+            raise AssertionError("voice mode must not access dm._settings")
+
+        @property
+        def rules(self):
+            return dm_base.rules
+
+        @property
+        def active_character(self):
+            return dm_base.active_character
+
+        @property
+        def campaign(self):
+            return dm_base.campaign
+
+        @property
+        def personality(self):
+            return dm_base.personality
+
+        async def start_campaign(self):
+            return "Opening scene."
+
+        async def end_session(self):
+            return None
+
+    seen_sample_rates.clear()
+    inputs2 = iter(["", "/quit"])
+    monkeypatch.setattr(voice.console, "input", lambda *_a, **_kw: next(inputs2))
+
+    await voice.run_voice_session(_NoPrivateSettingsDM(), mem, stt, MagicMock())
+    assert seen_sample_rates == [24000]
+
+
